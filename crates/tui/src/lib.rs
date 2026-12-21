@@ -281,16 +281,15 @@ impl App {
         self.settings_area = right;
 
         // Modules.
-        let items: Vec<ListItem> = std::iter::once(ListItem::new("About"))
+        let items: Vec<ListItem> = std::iter::once(ListItem::new(" About"))
             .chain(self.modules.iter().map(|m| match m.support {
-                Support::Supported => ListItem::new(m.title),
-                _ => ListItem::new(format!("{} (n/a)", m.title)).dim(),
+                Support::Supported => ListItem::new(format!(" {}", m.title)),
+                _ => ListItem::new(format!(" {} (n/a)", m.title)).dim(),
             }))
             .collect();
         let list = List::new(items)
             .block(pane(" Modules ", self.focus == Focus::Modules))
-            .highlight_symbol("▸ ")
-            .highlight_style(Style::new().add_modifier(Modifier::BOLD));
+            .highlight_style(selection(self.focus == Focus::Modules));
         frame.render_stateful_widget(list, left, &mut self.module_list);
 
         let Page::Module(index) = self.page() else {
@@ -339,7 +338,7 @@ impl App {
                 )
                 .header(header)
                 .block(block)
-                .row_highlight_style(Style::new().reversed());
+                .row_highlight_style(selection(self.focus == Focus::Settings));
                 frame.render_stateful_widget(table, right, &mut self.settings_table);
             }
             Err(err) => frame.render_widget(
@@ -490,6 +489,18 @@ fn section_lines(section: &Section) -> Vec<Line<'static>> {
         .collect()
 }
 
+/// The selected row: a cyan bar in the focused pane, a grey one elsewhere,
+/// so the open module stays visible while the keys go to the other pane.
+/// Not dim text: dim already means a module is not available here.
+fn selection(focused: bool) -> Style {
+    let bar = if focused {
+        Style::new().black().on_cyan()
+    } else {
+        Style::new().white().on_dark_gray()
+    };
+    bar.add_modifier(Modifier::BOLD)
+}
+
 fn pane(title: &str, focused: bool) -> Block<'static> {
     let block = Block::bordered().title(title.to_owned());
     if focused {
@@ -509,6 +520,7 @@ mod tests {
 
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
 
     use super::*;
 
@@ -526,6 +538,23 @@ mod tests {
             .join("\n")
     }
 
+    /// Text of the rows drawn with a bar of `color` in the Modules pane.
+    fn bar(app: &mut App, color: Color) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(110, 30)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .filter_map(|y| {
+                let row: String = (0..24)
+                    .map(|x| &buffer[(x, y)])
+                    .filter(|cell| cell.bg == color)
+                    .map(|cell| cell.symbol())
+                    .collect();
+                (!row.is_empty()).then(|| row.trim().to_owned())
+            })
+            .collect()
+    }
+
     fn app() -> App {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/fixtures/ubuntu-zram");
         App::new(&Ctx::new(root).unwrap(), &Registry::builtin()).unwrap()
@@ -535,17 +564,22 @@ mod tests {
     fn opens_on_about_then_shows_modules() {
         let mut app = app();
         let about = screen(&mut app, 110, 30);
-        assert!(about.contains("▸ About"), "{about}");
+        assert_eq!(bar(&mut app, Color::Cyan), ["About"]);
         assert!(about.contains("zram provider"), "{about}");
         assert!(about.contains("Version"), "{about}");
 
         app.step(1);
         let memory = screen(&mut app, 110, 30);
-        assert!(memory.contains("▸ Memory"), "{memory}");
+        assert_eq!(bar(&mut app, Color::Cyan), ["Memory"]);
         assert!(memory.contains("Swappiness"), "{memory}");
 
         app.step(1); // Wraps back to About.
-        assert!(screen(&mut app, 110, 30).contains("▸ About"));
+        assert_eq!(bar(&mut app, Color::Cyan), ["About"]);
+
+        // With the keys in the other pane, the open module keeps a grey bar.
+        app.focus = Focus::Settings;
+        assert_eq!(bar(&mut app, Color::DarkGray), ["About"]);
+        assert!(bar(&mut app, Color::Cyan).is_empty());
     }
 
     #[test]
