@@ -45,43 +45,48 @@ struct App {
     system: String,
 }
 
-pub fn run(ctx: &Ctx, registry: &Registry) -> Result<()> {
-    let state = State::load(ctx)?;
-    let modules = registry
-        .modules()
-        .map(|module| ModuleView {
-            title: module.title(),
-            support: module.detect(ctx),
-            settings: module
-                .read(ctx, &state)
-                .map(|states| {
-                    states
-                        .into_iter()
-                        .filter_map(|s| {
-                            let spec = module.specs().iter().find(|spec| spec.key == s.key)?;
-                            Some((*spec, s))
-                        })
-                        .collect()
-                })
-                .map_err(|e| e.to_string()),
+impl App {
+    fn new(ctx: &Ctx, registry: &Registry) -> Result<Self> {
+        let state = State::load(ctx)?;
+        let modules = registry
+            .modules()
+            .map(|module| ModuleView {
+                title: module.title(),
+                support: module.detect(ctx),
+                settings: module
+                    .read(ctx, &state)
+                    .map(|states| {
+                        states
+                            .into_iter()
+                            .filter_map(|s| {
+                                let spec = module.specs().iter().find(|spec| spec.key == s.key)?;
+                                Some((*spec, s))
+                            })
+                            .collect()
+                    })
+                    .map_err(|e| e.to_string()),
+            })
+            .collect();
+
+        let platform = ctx.platform();
+        let backend = ctx.backend().map(|b| b.name()).unwrap_or("read-only");
+        Ok(App {
+            modules,
+            focus: Focus::Modules,
+            module_list: ListState::default().with_selected(Some(0)),
+            settings_table: TableState::default().with_selected(Some(0)),
+            modules_area: Rect::default(),
+            settings_area: Rect::default(),
+            system: format!(
+                "{} · {} · backend: {backend}",
+                platform.os.pretty_name, platform.init
+            ),
         })
-        .collect();
+    }
+}
 
-    let platform = ctx.platform();
-    let backend = ctx.backend().map(|b| b.name()).unwrap_or("read-only");
-    let mut app = App {
-        modules,
-        focus: Focus::Modules,
-        module_list: ListState::default().with_selected(Some(0)),
-        settings_table: TableState::default().with_selected(Some(0)),
-        modules_area: Rect::default(),
-        settings_area: Rect::default(),
-        system: format!(
-            "{} · {} · backend: {backend}",
-            platform.os.pretty_name, platform.init
-        ),
-    };
-
+pub fn run(ctx: &Ctx, registry: &Registry) -> Result<()> {
+    let mut app = App::new(ctx, registry)?;
     let mut terminal = ratatui::init();
     // ratatui's panic hook restores the screen but not mouse capture; without
     // this, a panic would leave the shell printing escape codes on every move.
