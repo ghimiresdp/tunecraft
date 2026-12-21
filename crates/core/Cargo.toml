@@ -1,0 +1,10 @@
+[package]
+name = "tunecraft-core"
+description = "Settings model, modules, init-system backends and executor for Tunecraft"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
