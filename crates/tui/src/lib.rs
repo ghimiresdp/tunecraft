@@ -16,7 +16,7 @@ use ratatui::text::Line;
 use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 use tunecraft_core::{
-    about::About,
+    about::{About, Section},
     ctx::Ctx,
     model::{SettingSpec, SettingState, Support, Value},
     modules::Registry,
@@ -52,6 +52,8 @@ struct App {
     /// Where the panes were drawn last, to map mouse positions to rows.
     modules_area: Rect,
     settings_area: Rect,
+    /// First line of the About page in view, when it is taller than its pane.
+    about_scroll: u16,
     system: String,
 }
 
@@ -88,6 +90,7 @@ impl App {
             settings_table: TableState::default().with_selected(Some(0)),
             modules_area: Rect::default(),
             settings_area: Rect::default(),
+            about_scroll: 0,
             system: format!(
                 "{} · {} · backend: {backend}",
                 platform.os.pretty_name, platform.init
@@ -178,6 +181,7 @@ impl App {
                 if self.module_list.selected() != Some(index) {
                     self.module_list.select(Some(index));
                     self.settings_table.select(Some(0));
+                    self.about_scroll = 0;
                 }
             }
             Focus::Settings => self.settings_table.select(Some(index)),
@@ -186,6 +190,9 @@ impl App {
 
     /// Keyboard movement in the focused pane; wraps around at either end.
     fn step(&mut self, delta: isize) {
+        if self.focus == Focus::Settings && self.page() == Page::About {
+            return self.scroll_about(delta);
+        }
         let len = self.len(self.focus);
         if len == 0 {
             return;
@@ -197,6 +204,9 @@ impl App {
     /// Wheel movement in the pane under the pointer; stops at either end, so
     /// a fast scroll does not cycle through the list.
     fn scroll(&mut self, pane: Focus, delta: isize) {
+        if pane == Focus::Settings && self.page() == Page::About {
+            return self.scroll_about(delta);
+        }
         let len = self.len(pane);
         if len == 0 {
             return;
@@ -206,6 +216,13 @@ impl App {
             .saturating_add_signed(delta)
             .min(len - 1);
         self.select(pane, next);
+    }
+
+    /// Clamped to the content when the page is drawn.
+    fn scroll_about(&mut self, delta: isize) {
+        self.about_scroll = self
+            .about_scroll
+            .saturating_add_signed(delta.clamp(-1, 1) as i16);
     }
 
     fn on_mouse(&mut self, mouse: MouseEvent) {
@@ -247,9 +264,14 @@ impl App {
     }
 
     fn draw(&mut self, frame: &mut Frame) {
+        // The About page has no Details pane, so it gets the full height.
+        let details_height = match self.page() {
+            Page::About => 0,
+            Page::Module(_) => 8,
+        };
         let [main, details, footer] = Layout::vertical([
             Constraint::Min(8),
-            Constraint::Length(8),
+            Constraint::Length(details_height),
             Constraint::Length(1),
         ])
         .areas(frame.area());
@@ -272,7 +294,7 @@ impl App {
         frame.render_stateful_widget(list, left, &mut self.module_list);
 
         let Page::Module(index) = self.page() else {
-            self.draw_about(frame, right, details);
+            self.draw_about(frame, right);
             self.draw_footer(frame, footer);
             return;
         };
@@ -338,41 +360,77 @@ impl App {
         self.draw_footer(frame, footer);
     }
 
-    fn draw_about(&self, frame: &mut Frame, right: Rect, details: Rect) {
-        let sections = self.about.sections();
-        let width = sections
+    fn draw_about(&mut self, frame: &mut Frame, area: Rect) {
+        let inner = Block::bordered().inner(area);
+
+        let columns: Vec<Vec<Line>> = self.about.sections().iter().map(section_lines).collect();
+        let widths: Vec<u16> = columns
             .iter()
-            .flat_map(|s| s.fields.iter().map(|(label, _)| label.len()))
+            .map(|lines| lines.iter().map(Line::width).max().unwrap_or(0) as u16)
+            .collect();
+        const GAP: u16 = 4;
+        let side_by_side =
+            widths.iter().sum::<u16>() + GAP * (widths.len() as u16 - 1) <= inner.width;
+
+        // Side by side when the pane is wide enough, so it fits short
+        // terminals; stacked otherwise.
+        let (areas, columns) = if side_by_side {
+            let constraints = widths.iter().map(|w| Constraint::Length(w + GAP));
+            (
+                Layout::horizontal(constraints).split(inner).to_vec(),
+                columns,
+            )
+        } else {
+            let mut stacked = Vec::new();
+            for (i, lines) in columns.into_iter().enumerate() {
+                if i > 0 {
+                    stacked.push(Line::default());
+                }
+                stacked.extend(lines);
+            }
+            (vec![inner], vec![stacked])
+        };
+
+        let paragraphs: Vec<(Paragraph, Rect)> = columns
+            .into_iter()
+            .zip(areas)
+            .map(|(lines, area)| (Paragraph::new(lines).wrap(Wrap { trim: false }), area))
+            .collect();
+        // Counted after wrapping, so the last line can always be scrolled to.
+        let tallest = paragraphs
+            .iter()
+            .map(|(p, area)| p.line_count(area.width))
             .max()
-            .unwrap_or(0);
-        let mut lines = Vec::new();
-        for (i, section) in sections.iter().enumerate() {
-            if i > 0 {
-                lines.push(Line::default());
+            .unwrap_or(0) as u16;
+        self.about_scroll = self.about_scroll.min(tallest.saturating_sub(inner.height));
+
+        let above = self.about_scroll;
+        let below = tallest.saturating_sub(above + inner.height);
+        let mut block = pane(" About ", self.focus == Focus::Settings);
+        if above > 0 || below > 0 {
+            let mut parts = Vec::new();
+            if above > 0 {
+                parts.push(format!("↑ {above} above"));
             }
-            lines.push(Line::from(section.title).bold());
-            for (label, value) in &section.fields {
-                lines.push(Line::from(vec![
-                    format!("  {label:<width$}  ").dim(),
-                    value.clone().into(),
-                ]));
+            if below > 0 {
+                parts.push(format!("↓ {below} more"));
             }
+            let how = if self.focus == Focus::Settings {
+                "j/k or wheel"
+            } else {
+                "wheel, or Tab then j/k"
+            };
+            block = block.title_bottom(
+                Line::from(format!(" {} ({how}) ", parts.join(" · ")))
+                    .right_aligned()
+                    .yellow(),
+            );
         }
-        frame.render_widget(
-            Paragraph::new(lines)
-                .wrap(Wrap { trim: false })
-                .block(pane(" About ", self.focus == Focus::Settings)),
-            right,
-        );
-        frame.render_widget(
-            Paragraph::new(vec![
-                Line::from("Pick a module on the left to see its settings."),
-                Line::from("Change them with `tune set KEY=VALUE`; `tune info` prints this page."),
-            ])
-            .wrap(Wrap { trim: true })
-            .block(Block::bordered().title(" Details ")),
-            details,
-        );
+        frame.render_widget(block, area);
+
+        for (paragraph, area) in paragraphs {
+            frame.render_widget(paragraph.scroll((self.about_scroll, 0)), area);
+        }
     }
 
     fn draw_footer(&self, frame: &mut Frame, footer: Rect) {
@@ -414,6 +472,24 @@ impl App {
     }
 }
 
+/// A bold title, then `label  value` lines with aligned values.
+fn section_lines(section: &Section) -> Vec<Line<'static>> {
+    let width = section
+        .fields
+        .iter()
+        .map(|(label, _)| label.len())
+        .max()
+        .unwrap_or(0);
+    std::iter::once(Line::from(section.title).bold())
+        .chain(section.fields.iter().map(|(label, value)| {
+            Line::from(vec![
+                format!("  {label:<width$}  ").dim(),
+                value.clone().into(),
+            ])
+        }))
+        .collect()
+}
+
 fn pane(title: &str, focused: bool) -> Block<'static> {
     let block = Block::bordered().title(title.to_owned());
     if focused {
@@ -436,8 +512,8 @@ mod tests {
 
     use super::*;
 
-    fn screen(app: &mut App) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(110, 30)).unwrap();
+    fn screen(app: &mut App, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| app.draw(frame)).unwrap();
         let buffer = terminal.backend().buffer();
         (0..buffer.area.height)
@@ -450,22 +526,51 @@ mod tests {
             .join("\n")
     }
 
+    fn app() -> App {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/fixtures/ubuntu-zram");
+        App::new(&Ctx::new(root).unwrap(), &Registry::builtin()).unwrap()
+    }
+
     #[test]
     fn opens_on_about_then_shows_modules() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/fixtures/ubuntu-zram");
-        let mut app = App::new(&Ctx::new(root).unwrap(), &Registry::builtin()).unwrap();
-
-        let about = screen(&mut app);
+        let mut app = app();
+        let about = screen(&mut app, 110, 30);
         assert!(about.contains("▸ About"), "{about}");
         assert!(about.contains("zram provider"), "{about}");
         assert!(about.contains("Version"), "{about}");
 
         app.step(1);
-        let memory = screen(&mut app);
+        let memory = screen(&mut app, 110, 30);
         assert!(memory.contains("▸ Memory"), "{memory}");
         assert!(memory.contains("Swappiness"), "{memory}");
 
         app.step(1); // Wraps back to About.
-        assert!(screen(&mut app).contains("▸ About"));
+        assert!(screen(&mut app, 110, 30).contains("▸ About"));
+    }
+
+    #[test]
+    fn about_fits_a_short_wide_terminal() {
+        let about = screen(&mut app(), 200, 17);
+        assert!(about.contains("zram provider"), "{about}");
+        assert!(about.contains("Snapshots"), "{about}");
+        assert!(!about.contains("more ("), "nothing is hidden: {about}");
+    }
+
+    #[test]
+    fn about_scrolls_when_it_does_not_fit() {
+        let mut app = app();
+        let top = screen(&mut app, 80, 10);
+        assert!(!top.contains("zram provider"), "{top}");
+        assert!(top.contains("more (wheel, or Tab then j/k)"), "{top}");
+
+        app.focus = Focus::Settings;
+        for _ in 0..50 {
+            app.step(1);
+        }
+        let bottom = screen(&mut app, 80, 10);
+        // The wrapped --root path is the tallest field; its end must be reachable.
+        assert!(bottom.contains("Snapshots"), "{bottom}");
+        assert!(bottom.contains("above (j/k or wheel)"), "{bottom}");
+        assert!(!bottom.contains("more"), "{bottom}");
     }
 }
