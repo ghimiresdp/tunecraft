@@ -16,6 +16,7 @@
 //! them testable against a fake root ([`ctx::Ctx`]) and keeps every
 //! init-system difference inside a backend.
 
+pub mod about;
 pub mod ctx;
 pub mod error;
 pub mod executor;

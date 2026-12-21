@@ -29,7 +29,7 @@ sudo tune set memory.swappiness=180 memory.page_cluster=0
 sudo tune apply                        # re-apply managed settings, fix drift
 tune snapshots
 sudo tune revert                       # undo the last change
-tune info                              # distro, init system, backend
+tune info                              # system, zram, version (alias: about)
 ```
 
 Every command takes `--json`. `--root <dir>` runs against a copy of a system
