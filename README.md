@@ -1,2 +1,52 @@
-# tunecraft
-Tune your Linux system from one place: zram, sysctl, I/O, CPU and more. Preview every change as a diff, apply it safely, revert in one step.
+# Tunecraft
+
+Tune your Linux system from one place: zram, sysctl, I/O, CPU and more.
+Preview every change as a diff, apply it safely, revert in one step.
+
+Tunecraft has a CLI for scripts and servers and a TUI for interactive use. A
+GUI can come later on the same core.
+
+For every setting it shows the **running** value, the value **saved** for the
+next boot (and which file sets it), the **default**, and a **recommendation**
+for this machine. It warns when another config file overrides it.
+
+> **Status:** early development. The memory module (swappiness, cache
+> pressure, dirty-page limits, swap read-ahead) works on systemd distros;
+> other init systems are detected and shown read-only. See the roadmap in
+> [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## Usage
+
+Tunecraft installs one command, `tune`. (Not to be confused with Red Hat's
+`tuned` daemon and `tuned-adm`, which are unrelated.)
+
+```sh
+tune                                   # TUI
+tune status                            # all settings
+tune get memory.swappiness             # one setting, with help text
+tune set memory.swappiness=180 --dry-run
+sudo tune set memory.swappiness=180 memory.page_cluster=0
+sudo tune apply                        # re-apply managed settings, fix drift
+tune snapshots
+sudo tune revert                       # undo the last change
+tune info                              # distro, init system, backend
+```
+
+Every command takes `--json`. `--root <dir>` runs against a copy of a system
+(for example a test fixture) instead of `/`; it needs no root and only prints
+the commands it would run.
+
+## Development
+
+```sh
+cargo test --workspace
+cargo clippy --workspace --all-targets
+cp -r crates/core/tests/fixtures/ubuntu-zram /tmp/fake-root
+cargo run -- --root /tmp/fake-root status
+```
+
+Requires Rust 1.88+. See [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).

@@ -1,0 +1,15 @@
+[package]
+name = "tunecraft-tui"
+description = "Terminal UI for Tunecraft"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+tunecraft-core.workspace = true
+anyhow.workspace = true
+ratatui.workspace = true
+
+[lints]
+workspace = true

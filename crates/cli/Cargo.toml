@@ -1,0 +1,22 @@
+[package]
+name = "tunecraft"
+description = "Inspect and tune Linux system settings from one place"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tune"
+path = "src/main.rs"
+
+[dependencies]
+tunecraft-core.workspace = true
+tunecraft-tui.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+rustix.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

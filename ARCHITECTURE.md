@@ -1,0 +1,85 @@
+# Architecture
+
+## Crates
+
+| Crate                            | Role                                                                            |
+| -------------------------------- | ------------------------------------------------------------------------------- |
+| `crates/core` (`tunecraft-core`) | Model, modules, init-system backends, planner, executor, snapshots. No UI code. |
+| `crates/cli` (`tunecraft`)       | Installs the `tune` binary. Subcommands with clap; no subcommand opens the TUI. |
+| `crates/tui` (`tunecraft-tui`)   | ratatui interface, used by the binary.                                          |
+| _later_ `crates/helper`          | Root D-Bus service with polkit, so a GUI never runs as root.                    |
+
+## Flow
+
+```mermaid
+flowchart TD
+    read["Module::read"] --> setting["SettingState<br/>current / saved / default /<br/>recommended / conflicts"]
+
+    changes(["changes"]) --> state
+
+    subgraph plan ["planner::plan"]
+        state["State<br/>wanted values"]
+        intent["Intent<br/>Sysctl, Sysfs, Service<br/>(init-neutral)"]
+        op["Op<br/>WriteFile, RemoveFile,<br/>WriteKernelParam, Run"]
+        result["Plan"]
+        state -->|"Module::intents"| intent
+        intent -->|"Backend::lower"| op
+        op -->|"drop no-op ops"| result
+    end
+
+    result --> validate
+
+    subgraph apply ["executor::apply"]
+        validate --> snapshot --> run["run ops"]
+        run -.->|"on error"| rollback["roll back"]
+    end
+```
+
+Rules that keep this extensible:
+
+- **Modules never touch the system.** They read through `Ctx` and return
+  `Intent`s. Tests run them against fixture folders.
+- **The state file is the source of truth.** `/etc/tunecraft/state.toml` holds
+  every managed value; the files Tunecraft owns are rendered from it in full, so
+  `apply` is idempotent and a state file can be copied to other machines.
+- **Ops are data.** A plan can be printed, serialized (`--json`), validated
+  against an allowlist of paths and programs, and snapshotted before it runs.
+  The future root helper will accept the same ops and run the same validation.
+- **Frontends only call core.** CLI, TUI and a future GUI share every rule.
+
+## Init systems
+
+For now, Tunecraft's features target systemd, which nearly all mainstream
+distros use. We are open to supporting other init systems (OpenRC, runit, s6,
+dinit) if enough people want Tunecraft on non-systemd systems.
+
+To keep that possible, modules never call init tools or write init-specific
+files. They ask for an outcome ("vm.swappiness = 180, kept across reboots";
+"fstrim enabled"), and `platform::Backend` decides how to do it. Today the only
+backend is systemd; adding another one should not require changing modules.
+The steps are in the docs of `crates/core/src/platform/mod.rs`.
+
+On a system without a backend, Tunecraft still reads every setting but refuses
+to change any of them (`Error::NoBackend`).
+
+## TUI apply (next milestone)
+
+The TUI runs as the normal user. To apply, it will suspend itself, run
+`sudo tune set k=v ... --yes`, and resume. The root process plans again
+from the requested changes, never from a plan file the user could edit, so
+there is one apply path, and it validates everything.
+
+## Roadmap
+
+1. [x] Foundation: Ctx, platform detection, executor, snapshots, memory module,
+       CLI, read-only TUI.
+2. [ ] zram, journald, fstrim modules (first use of `Service` intents; snapshots
+       must record service state).
+3. [ ] TUI editing and the sudo handoff.
+4. [ ] THP, I/O scheduler, CPU (read-only when TLP, power-profiles-daemon, tuned
+       or auto-cpufreq is present), OOM.
+5. [ ] Profiles (`export` / `apply -f`) and hardware-based recommendations.
+6. [ ] Other init systems, if there is demand (OpenRC first: it covers Alpine,
+       Gentoo, and Artix and Devuan with OpenRC).
+7. [ ] Simple sysctl and sysfs settings defined in TOML files, D-Bus helper,
+       GUI, kernel boot parameters.
