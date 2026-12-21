@@ -76,3 +76,28 @@ pub fn persisted(ctx: &Ctx, sources: &[PathBuf]) -> Result<BTreeMap<String, Pers
     }
     Ok(values)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_keys_comments_and_prefixes() {
+        let text = "# comment\n; also comment\n\nvm.swappiness=10\n-vm/dirty_ratio = 15 \n";
+        assert_eq!(
+            parse(text),
+            vec![
+                ("vm.swappiness".into(), "10".into()),
+                ("vm.dirty_ratio".into(), "15".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn proc_path_maps_dots() {
+        assert_eq!(
+            proc_path("vm.page-cluster"),
+            PathBuf::from("/proc/sys/vm/page-cluster")
+        );
+    }
+}
