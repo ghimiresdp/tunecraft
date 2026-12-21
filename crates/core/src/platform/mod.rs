@@ -67,6 +67,16 @@ pub enum DeviceManager {
     None,
 }
 
+impl fmt::Display for DeviceManager {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            DeviceManager::Udev => "udev",
+            DeviceManager::Mdev => "mdev",
+            DeviceManager::None => "none",
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct OsRelease {
     pub id: String,
