@@ -1687,6 +1687,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "rustix",
  "serde_json",
  "tunecraft-core",
  "tunecraft-tui",

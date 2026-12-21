@@ -1,13 +1,18 @@
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use tunecraft_core::{
     ctx::Ctx,
+    executor::{self, HostRunner, RecordingRunner, Runner},
     model::{SettingState, Value},
     modules::Registry,
+    planner::{self, Plan},
+    snapshot,
     state::State,
 };
 
@@ -38,6 +43,32 @@ enum Command {
     Status { module: Option<String> },
     /// Show one setting in detail.
     Get { key: String },
+    /// Change settings, e.g. `tune set memory.swappiness=180`.
+    Set {
+        #[arg(required = true, value_name = "KEY=VALUE")]
+        assignments: Vec<String>,
+        /// Show the plan without applying it.
+        #[arg(long)]
+        dry_run: bool,
+        /// Apply without asking.
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Apply all managed settings again, fixing anything that drifted.
+    Apply {
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Restore a snapshot (the latest if no id is given).
+    Revert {
+        id: Option<String>,
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// List snapshots.
+    Snapshots,
     /// Show the detected distro, init system and backend.
     Info,
 }
@@ -65,6 +96,24 @@ fn run() -> Result<()> {
         Command::Tui => tunecraft_tui::run(&ctx, &registry),
         Command::Status { module } => status(&ctx, &registry, module.as_deref(), json),
         Command::Get { key } => get(&ctx, &registry, &key, json),
+        Command::Set {
+            assignments,
+            dry_run,
+            yes,
+        } => {
+            let changes = assignments
+                .iter()
+                .map(|a| planner::parse_assignment(&registry, a))
+                .collect::<Result<Vec<_>, _>>()?;
+            let plan = planner::plan(&ctx, &registry, &State::load(&ctx)?, &changes)?;
+            execute(&ctx, &plan, dry_run, yes, json)
+        }
+        Command::Apply { dry_run, yes } => {
+            let plan = planner::plan(&ctx, &registry, &State::load(&ctx)?, &[])?;
+            execute(&ctx, &plan, dry_run, yes, json)
+        }
+        Command::Revert { id, yes } => revert(&ctx, id, yes),
+        Command::Snapshots => snapshots(&ctx, json),
         Command::Info => info(&ctx, json),
     }
 }
@@ -172,6 +221,100 @@ fn print_setting(title: &str, help: &str, s: &SettingState) {
     }
 }
 
+fn execute(ctx: &Ctx, plan: &Plan, dry_run: bool, yes: bool, json: bool) -> Result<()> {
+    if plan.is_empty() {
+        if json {
+            println!("{}", serde_json::to_string_pretty(plan)?);
+        } else {
+            println!("Nothing to do: the system already matches.");
+        }
+        return Ok(());
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(plan)?);
+    } else {
+        println!("Plan:");
+        for op in &plan.ops {
+            for line in planner::describe(ctx, op)?.lines() {
+                println!("  {line}");
+            }
+        }
+    }
+    if dry_run {
+        return Ok(());
+    }
+    require_root(ctx)?;
+    if !yes && !confirm("Apply these changes?")? {
+        eprintln!("Not applied.");
+        return Ok(());
+    }
+
+    let runner: Box<dyn Runner> = if ctx.is_host() {
+        Box::new(HostRunner)
+    } else {
+        Box::new(RecordingRunner {
+            echo: true,
+            ..Default::default()
+        })
+    };
+    if let Some(snap) = executor::apply(ctx, plan, runner.as_ref())? {
+        eprintln!("Applied. Undo with `tune revert {}`.", snap.id);
+    }
+    Ok(())
+}
+
+fn revert(ctx: &Ctx, id: Option<String>, yes: bool) -> Result<()> {
+    let target = match id {
+        Some(id) => snapshot::load(ctx, &id)?,
+        None => snapshot::list(ctx)?
+            .pop()
+            .context("there are no snapshots to revert to")?,
+    };
+    println!("Snapshot {} ({}) restores:", target.id, target.label);
+    for file in &target.files {
+        let what = if file.backup.is_some() {
+            "restore"
+        } else {
+            "remove"
+        };
+        println!("  {what} {}", file.path.display());
+    }
+    for param in &target.params {
+        println!("  set {} to {}", param.path.display(), param.previous);
+    }
+    require_root(ctx)?;
+    if !yes && !confirm("Revert?")? {
+        eprintln!("Not reverted.");
+        return Ok(());
+    }
+    let before = snapshot::revert(ctx, &target.id)?;
+    eprintln!(
+        "Reverted. The state before this revert is snapshot {}.",
+        before.id
+    );
+    Ok(())
+}
+
+fn snapshots(ctx: &Ctx, json: bool) -> Result<()> {
+    let all = snapshot::list(ctx)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&all)?);
+        return Ok(());
+    }
+    if all.is_empty() {
+        println!("No snapshots yet.");
+    }
+    for snap in all.iter().rev() {
+        println!(
+            "{:<14} {:>10}  {}",
+            snap.id,
+            age(snap.created_unix),
+            snap.label
+        );
+    }
+    Ok(())
+}
+
 fn info(ctx: &Ctx, json: bool) -> Result<()> {
     let platform = ctx.platform();
     let backend = ctx.backend().map(|b| b.name()).ok();
@@ -195,6 +338,38 @@ fn info(ctx: &Ctx, json: bool) -> Result<()> {
     Ok(())
 }
 
+fn require_root(ctx: &Ctx) -> Result<()> {
+    if ctx.is_host() && !rustix::process::geteuid().is_root() {
+        bail!("changing system settings needs root; run the same command with sudo");
+    }
+    Ok(())
+}
+
+fn confirm(question: &str) -> Result<bool> {
+    if !io::stdin().is_terminal() {
+        bail!("not asking for confirmation without a terminal; pass --yes");
+    }
+    eprint!("{question} [y/N] ");
+    io::stderr().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
+}
+
 fn show(value: &Option<Value>) -> String {
     value.as_ref().map_or_else(|| "-".into(), Value::to_string)
+}
+
+fn age(created_unix: u64) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(created_unix);
+    let secs = now.saturating_sub(created_unix);
+    match secs {
+        0..60 => "just now".into(),
+        60..3600 => format!("{}m ago", secs / 60),
+        3600..86400 => format!("{}h ago", secs / 3600),
+        _ => format!("{}d ago", secs / 86400),
+    }
 }
