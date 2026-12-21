@@ -1,5 +1,6 @@
-//! Terminal UI. For now a read-only browser of every module and setting;
-//! editing (with the sudo handoff described in ARCHITECTURE.md) comes next.
+//! Terminal UI. For now a read-only browser of every module and setting,
+//! opened on an About page; editing (with the sudo handoff described in
+//! ARCHITECTURE.md) comes next.
 
 use std::io;
 
@@ -15,6 +16,7 @@ use ratatui::text::Line;
 use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 use tunecraft_core::{
+    about::About,
     ctx::Ctx,
     model::{SettingSpec, SettingState, Support, Value},
     modules::Registry,
@@ -34,7 +36,15 @@ enum Focus {
     Settings,
 }
 
+/// What the right-hand pane shows, picked in the Modules list.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    About,
+    Module(usize),
+}
+
 struct App {
+    about: About,
     modules: Vec<ModuleView>,
     focus: Focus,
     module_list: ListState,
@@ -71,6 +81,7 @@ impl App {
         let platform = ctx.platform();
         let backend = ctx.backend().map(|b| b.name()).unwrap_or("read-only");
         Ok(App {
+            about: About::gather(ctx),
             modules,
             focus: Focus::Modules,
             module_list: ListState::default().with_selected(Some(0)),
@@ -135,17 +146,21 @@ impl App {
         }
     }
 
-    fn module_index(&self) -> usize {
-        self.module_list.selected().unwrap_or(0)
+    /// Row 0 of the Modules list is About; module rows follow.
+    fn page(&self) -> Page {
+        match self.module_list.selected().unwrap_or(0) {
+            0 => Page::About,
+            i => Page::Module(i - 1),
+        }
     }
 
     fn len(&self, pane: Focus) -> usize {
-        match pane {
-            Focus::Modules => self.modules.len(),
-            Focus::Settings => self.modules[self.module_index()]
-                .settings
-                .as_ref()
-                .map_or(0, Vec::len),
+        match (pane, self.page()) {
+            (Focus::Modules, _) => self.modules.len() + 1,
+            (Focus::Settings, Page::About) => 0,
+            (Focus::Settings, Page::Module(i)) => {
+                self.modules[i].settings.as_ref().map_or(0, Vec::len)
+            }
         }
     }
 
@@ -242,22 +257,25 @@ impl App {
             Layout::horizontal([Constraint::Length(24), Constraint::Min(40)]).areas(main);
         self.modules_area = left;
         self.settings_area = right;
-        let index = self.module_index();
 
         // Modules.
-        let items: Vec<ListItem> = self
-            .modules
-            .iter()
-            .map(|m| match m.support {
+        let items: Vec<ListItem> = std::iter::once(ListItem::new("About"))
+            .chain(self.modules.iter().map(|m| match m.support {
                 Support::Supported => ListItem::new(m.title),
                 _ => ListItem::new(format!("{} (n/a)", m.title)).dim(),
-            })
+            }))
             .collect();
         let list = List::new(items)
             .block(pane(" Modules ", self.focus == Focus::Modules))
             .highlight_symbol("▸ ")
             .highlight_style(Style::new().add_modifier(Modifier::BOLD));
         frame.render_stateful_widget(list, left, &mut self.module_list);
+
+        let Page::Module(index) = self.page() else {
+            self.draw_about(frame, right, details);
+            self.draw_footer(frame, footer);
+            return;
+        };
 
         // Settings of the selected module.
         let module = &self.modules[index];
@@ -317,7 +335,47 @@ impl App {
                 .block(Block::bordered().title(" Details ")),
             details,
         );
+        self.draw_footer(frame, footer);
+    }
 
+    fn draw_about(&self, frame: &mut Frame, right: Rect, details: Rect) {
+        let sections = self.about.sections();
+        let width = sections
+            .iter()
+            .flat_map(|s| s.fields.iter().map(|(label, _)| label.len()))
+            .max()
+            .unwrap_or(0);
+        let mut lines = Vec::new();
+        for (i, section) in sections.iter().enumerate() {
+            if i > 0 {
+                lines.push(Line::default());
+            }
+            lines.push(Line::from(section.title).bold());
+            for (label, value) in &section.fields {
+                lines.push(Line::from(vec![
+                    format!("  {label:<width$}  ").dim(),
+                    value.clone().into(),
+                ]));
+            }
+        }
+        frame.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .block(pane(" About ", self.focus == Focus::Settings)),
+            right,
+        );
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from("Pick a module on the left to see its settings."),
+                Line::from("Change them with `tune set KEY=VALUE`; `tune info` prints this page."),
+            ])
+            .wrap(Wrap { trim: true })
+            .block(Block::bordered().title(" Details ")),
+            details,
+        );
+    }
+
+    fn draw_footer(&self, frame: &mut Frame, footer: Rect) {
         frame.render_widget(
             Line::from(format!(
                 " ↑↓/click select · Tab switch · q quit │ {} │ view only, use `tune set`",
@@ -329,7 +387,10 @@ impl App {
     }
 
     fn detail_lines(&self) -> Vec<Line<'static>> {
-        let Ok(rows) = &self.modules[self.module_index()].settings else {
+        let Page::Module(index) = self.page() else {
+            return Vec::new();
+        };
+        let Ok(rows) = &self.modules[index].settings else {
             return Vec::new();
         };
         let Some((spec, s)) = self.settings_table.selected().and_then(|i| rows.get(i)) else {
@@ -364,4 +425,47 @@ fn pane(title: &str, focused: bool) -> Block<'static> {
 
 fn show(value: &Option<Value>) -> String {
     value.as_ref().map_or_else(|| "-".into(), Value::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    use super::*;
+
+    fn screen(app: &mut App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(110, 30)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn opens_on_about_then_shows_modules() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/fixtures/ubuntu-zram");
+        let mut app = App::new(&Ctx::new(root).unwrap(), &Registry::builtin()).unwrap();
+
+        let about = screen(&mut app);
+        assert!(about.contains("▸ About"), "{about}");
+        assert!(about.contains("zram provider"), "{about}");
+        assert!(about.contains("Version"), "{about}");
+
+        app.step(1);
+        let memory = screen(&mut app);
+        assert!(memory.contains("▸ Memory"), "{memory}");
+        assert!(memory.contains("Swappiness"), "{memory}");
+
+        app.step(1); // Wraps back to About.
+        assert!(screen(&mut app).contains("▸ About"));
+    }
 }
