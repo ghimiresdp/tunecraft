@@ -1,9 +1,15 @@
 //! Terminal UI. For now a read-only browser of every module and setting;
 //! editing (with the sudo handoff described in ARCHITECTURE.md) comes next.
 
+use std::io;
+
 use anyhow::Result;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind};
-use ratatui::layout::{Constraint, Layout};
+use ratatui::crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, MouseButton,
+    MouseEvent, MouseEventKind,
+};
+use ratatui::crossterm::execute;
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style, Stylize};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap};
@@ -22,7 +28,7 @@ struct ModuleView {
     settings: Result<Vec<(SettingSpec, SettingState)>, String>,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Focus {
     Modules,
     Settings,
@@ -33,6 +39,9 @@ struct App {
     focus: Focus,
     module_list: ListState,
     settings_table: TableState,
+    /// Where the panes were drawn last, to map mouse positions to rows.
+    modules_area: Rect,
+    settings_area: Rect,
     system: String,
 }
 
@@ -65,6 +74,8 @@ pub fn run(ctx: &Ctx, registry: &Registry) -> Result<()> {
         focus: Focus::Modules,
         module_list: ListState::default().with_selected(Some(0)),
         settings_table: TableState::default().with_selected(Some(0)),
+        modules_area: Rect::default(),
+        settings_area: Rect::default(),
         system: format!(
             "{} · {} · backend: {backend}",
             platform.os.pretty_name, platform.init
@@ -72,7 +83,17 @@ pub fn run(ctx: &Ctx, registry: &Registry) -> Result<()> {
     };
 
     let mut terminal = ratatui::init();
-    let result = app.event_loop(&mut terminal);
+    // ratatui's panic hook restores the screen but not mouse capture; without
+    // this, a panic would leave the shell printing escape codes on every move.
+    let restore_screen = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = execute!(io::stdout(), DisableMouseCapture);
+        restore_screen(info);
+    }));
+    let result = execute!(io::stdout(), EnableMouseCapture)
+        .map_err(anyhow::Error::from)
+        .and_then(|()| app.event_loop(&mut terminal));
+    let _ = execute!(io::stdout(), DisableMouseCapture);
     ratatui::restore();
     result
 }
@@ -81,12 +102,14 @@ impl App {
     fn event_loop(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
         loop {
             terminal.draw(|frame| self.draw(frame))?;
-            let Event::Key(key) = event::read()? else {
-                continue;
+            let key = match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => key,
+                Event::Mouse(mouse) => {
+                    self.on_mouse(mouse);
+                    continue;
+                }
+                _ => continue,
             };
-            if key.kind != KeyEventKind::Press {
-                continue;
-            }
             match key.code {
                 KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
                 KeyCode::Tab
@@ -111,28 +134,96 @@ impl App {
         self.module_list.selected().unwrap_or(0)
     }
 
+    fn len(&self, pane: Focus) -> usize {
+        match pane {
+            Focus::Modules => self.modules.len(),
+            Focus::Settings => self.modules[self.module_index()]
+                .settings
+                .as_ref()
+                .map_or(0, Vec::len),
+        }
+    }
+
+    fn selected(&self, pane: Focus) -> usize {
+        match pane {
+            Focus::Modules => self.module_list.selected(),
+            Focus::Settings => self.settings_table.selected(),
+        }
+        .unwrap_or(0)
+    }
+
+    fn select(&mut self, pane: Focus, index: usize) {
+        match pane {
+            Focus::Modules => {
+                if self.module_list.selected() != Some(index) {
+                    self.module_list.select(Some(index));
+                    self.settings_table.select(Some(0));
+                }
+            }
+            Focus::Settings => self.settings_table.select(Some(index)),
+        }
+    }
+
+    /// Keyboard movement in the focused pane; wraps around at either end.
     fn step(&mut self, delta: isize) {
-        let (len, selected) = match self.focus {
-            Focus::Modules => (self.modules.len(), self.module_list.selected()),
-            Focus::Settings => (
-                self.modules[self.module_index()]
-                    .settings
-                    .as_ref()
-                    .map_or(0, Vec::len),
-                self.settings_table.selected(),
-            ),
-        };
+        let len = self.len(self.focus);
         if len == 0 {
             return;
         }
-        let next = (selected.unwrap_or(0) as isize + delta).rem_euclid(len as isize) as usize;
-        match self.focus {
-            Focus::Modules => {
-                self.module_list.select(Some(next));
-                self.settings_table.select(Some(0));
-            }
-            Focus::Settings => self.settings_table.select(Some(next)),
+        let next = (self.selected(self.focus) as isize + delta).rem_euclid(len as isize);
+        self.select(self.focus, next as usize);
+    }
+
+    /// Wheel movement in the pane under the pointer; stops at either end, so
+    /// a fast scroll does not cycle through the list.
+    fn scroll(&mut self, pane: Focus, delta: isize) {
+        let len = self.len(pane);
+        if len == 0 {
+            return;
         }
+        let next = self
+            .selected(pane)
+            .saturating_add_signed(delta)
+            .min(len - 1);
+        self.select(pane, next);
+    }
+
+    fn on_mouse(&mut self, mouse: MouseEvent) {
+        let pos = Position::new(mouse.column, mouse.row);
+        let pane = if self.modules_area.contains(pos) {
+            Focus::Modules
+        } else if self.settings_area.contains(pos) {
+            Focus::Settings
+        } else {
+            return;
+        };
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.focus = pane;
+                if let Some(index) = self.row_at(pane, pos.y) {
+                    self.select(pane, index);
+                }
+            }
+            MouseEventKind::ScrollDown => self.scroll(pane, 1),
+            MouseEventKind::ScrollUp => self.scroll(pane, -1),
+            _ => {}
+        }
+    }
+
+    /// The list or table row drawn at screen row `y`, if any.
+    fn row_at(&self, pane: Focus, y: u16) -> Option<usize> {
+        let (area, offset, first_row) = match pane {
+            // Below the top border.
+            Focus::Modules => (self.modules_area, self.module_list.offset(), 1),
+            // Below the top border and the header row.
+            Focus::Settings => (self.settings_area, self.settings_table.offset(), 2),
+        };
+        if y >= area.bottom().saturating_sub(1) {
+            return None; // Bottom border.
+        }
+        let row = y.checked_sub(area.y + first_row)?;
+        let index = offset + usize::from(row);
+        (index < self.len(pane)).then_some(index)
     }
 
     fn draw(&mut self, frame: &mut Frame) {
@@ -144,6 +235,8 @@ impl App {
         .areas(frame.area());
         let [left, right] =
             Layout::horizontal([Constraint::Length(24), Constraint::Min(40)]).areas(main);
+        self.modules_area = left;
+        self.settings_area = right;
         let index = self.module_index();
 
         // Modules.
@@ -222,7 +315,7 @@ impl App {
 
         frame.render_widget(
             Line::from(format!(
-                " ↑↓ move · Tab switch · q quit │ {} │ view only, use `tune set`",
+                " ↑↓/click select · Tab switch · q quit │ {} │ view only, use `tune set`",
                 self.system
             ))
             .dim(),
