@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use tunecraft_core::{
+    about::About,
     ctx::Ctx,
     executor::{self, HostRunner, RecordingRunner, Runner},
     model::{SettingState, Value},
@@ -69,7 +70,9 @@ enum Command {
     },
     /// List snapshots.
     Snapshots,
-    /// Show the detected distro, init system and backend.
+    /// Show the system (distro, kernel, init, swap, zram) and Tunecraft's
+    /// version and backend.
+    #[command(visible_alias = "about")]
     Info,
 }
 
@@ -316,24 +319,25 @@ fn snapshots(ctx: &Ctx, json: bool) -> Result<()> {
 }
 
 fn info(ctx: &Ctx, json: bool) -> Result<()> {
-    let platform = ctx.platform();
-    let backend = ctx.backend().map(|b| b.name()).ok();
+    let about = About::gather(ctx);
     if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({ "platform": platform, "backend": backend }))?
-        );
+        println!("{}", serde_json::to_string_pretty(&about)?);
         return Ok(());
     }
-    println!("system          {}", platform.os.pretty_name);
-    println!("init            {}", platform.init);
-    println!("device manager  {:?}", platform.device_manager);
-    println!(
-        "backend         {}",
-        backend.unwrap_or("none: settings can be read but not changed")
-    );
-    if !ctx.is_host() {
-        println!("root            {}", ctx.sysroot().display());
+    let sections = about.sections();
+    let width = sections
+        .iter()
+        .flat_map(|s| s.fields.iter().map(|(label, _)| label.len()))
+        .max()
+        .unwrap_or(0);
+    for (i, section) in sections.iter().enumerate() {
+        if i > 0 {
+            println!();
+        }
+        println!("{}", section.title);
+        for (label, value) in &section.fields {
+            println!("  {label:<width$}  {value}");
+        }
     }
     Ok(())
 }
