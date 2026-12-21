@@ -8,6 +8,10 @@ edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
 
+[workspace.dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+thiserror = "2.0.21"
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
