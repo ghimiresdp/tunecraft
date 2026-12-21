@@ -41,6 +41,8 @@ the commands it would run.
 ```sh
 cargo test --workspace
 cargo clippy --workspace --all-targets
+cp -r crates/core/tests/fixtures/ubuntu-zram /tmp/fake-root
+cargo run -- --root /tmp/fake-root status
 ```
 
 Requires Rust 1.88+. See [ARCHITECTURE.md](ARCHITECTURE.md).
