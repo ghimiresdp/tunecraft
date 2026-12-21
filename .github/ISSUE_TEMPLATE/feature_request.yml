@@ -1,0 +1,59 @@
+name: Feature request
+description: A setting or module to add, support for a distro or init system, or a change to the CLI or TUI.
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Kind of request
+      options:
+        - New setting in an existing module
+        - New module
+        - Support for a distro or init system
+        - CLI or TUI behaviour
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What should Tunecraft do?
+      placeholder: |
+        Let me set the zram size, e.g. `tune set zram.size=8G`.
+    validations:
+      required: true
+
+  - type: textarea
+    id: why
+    attributes:
+      label: Why
+      description: The problem this solves, or the situation where you need it.
+    validations:
+      required: true
+
+  - type: textarea
+    id: where
+    attributes:
+      label: Where the setting lives
+      description: |
+        If you know: the sysctl or sysfs path, the config files and the tool
+        that reads them, with links to man pages or distro docs.
+      placeholder: |
+        /etc/systemd/zram-generator.conf, read by zram-generator; see
+        zram-generator.conf(5).
+
+  - type: input
+    id: systems
+    attributes:
+      label: Distros and init systems
+      description: Where you would use it.
+      placeholder: Fedora 43 (systemd), Alpine 3.23 (OpenRC)
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Other tools involved
+      description: |
+        Tools that already manage this setting and that Tunecraft would have to
+        respect, for example tuned, TLP or power-profiles-daemon.

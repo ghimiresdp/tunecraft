@@ -1,0 +1,66 @@
+name: Bug report
+description: Something Tunecraft did, showed or refused that it should not have.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Please search the existing issues first.
+
+        **Security problems** (for example a way to change settings without
+        root, or a write outside Tunecraft's own files) should be reported
+        privately; see the security policy instead.
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: Include the full error message, if there was one.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The commands you ran, or what you did in the TUI.
+      placeholder: |
+        tune set memory.swappiness=180 --dry-run
+        sudo tune set memory.swappiness=180
+      render: shell
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `tune --version`.
+      placeholder: tune 0.1.0
+    validations:
+      required: true
+
+  - type: textarea
+    id: info
+    attributes:
+      label: System
+      description: Output of `tune info --json` (distro, init system and backend).
+      render: json
+    validations:
+      required: true
+
+  - type: textarea
+    id: status
+    attributes:
+      label: Settings involved
+      description: |
+        Optional: output of `tune get <key>` for the settings involved, and the
+        contents of any config file it names.
+      render: text
