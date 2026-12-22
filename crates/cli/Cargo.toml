@@ -13,6 +13,8 @@ path = "src/main.rs"
 [dependencies]
 tunecraft-core.workspace = true
 tunecraft-tui.workspace = true
+anstream.workspace = true
+anstyle.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 rustix.workspace = true
