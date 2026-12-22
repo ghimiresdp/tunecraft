@@ -132,7 +132,7 @@ fn apply_is_idempotent_and_revert_restores_everything() {
     assert!(plan_set(&ctx, &[]).is_empty());
     assert!(runner.calls.borrow().is_empty());
 
-    snapshot::revert(&ctx, &snap.id).unwrap();
+    snapshot::revert(&ctx, &snap.id).unwrap().unwrap();
     let reverted = read_setting(&ctx, "memory.swappiness");
     assert_eq!(reverted.current, Some(Value::Int(60)));
     assert_eq!(reverted.persisted, None);
@@ -141,6 +141,44 @@ fn apply_is_idempotent_and_revert_restores_everything() {
 
     // The revert took its own snapshot, so it can be undone too.
     assert_eq!(snapshot::list(&ctx).unwrap().len(), 2);
+}
+
+#[test]
+fn revert_preview_shows_the_old_contents_and_skips_what_is_unchanged() {
+    let (_dir, ctx) = sandbox("ubuntu-zram");
+    let runner = RecordingRunner::default();
+    executor::apply(&ctx, &plan_set(&ctx, &["memory.swappiness=180"]), &runner).unwrap();
+    let second = executor::apply(&ctx, &plan_set(&ctx, &["memory.swappiness=100"]), &runner)
+        .unwrap()
+        .unwrap();
+
+    // Reverting the second change brings back the file the first one wrote.
+    let ops = snapshot::restore_ops(&ctx, &second).unwrap();
+    assert_eq!(
+        ops,
+        vec![
+            Op::WriteFile {
+                path: SYSCTL_FILE.into(),
+                contents: format!("{}\nvm.swappiness = 180\n", platform::MANAGED_HEADER),
+            },
+            Op::WriteFile {
+                path: "/etc/tunecraft/state.toml".into(),
+                contents: "[settings]\n\"memory.swappiness\" = 180\n".into(),
+            },
+            Op::WriteKernelParam {
+                path: "/proc/sys/vm/swappiness".into(),
+                value: "180".into(),
+            },
+        ]
+    );
+    let preview = planner::describe(&ctx, &ops[0]).unwrap();
+    assert!(preview.contains("-vm.swappiness = 100"), "{preview}");
+    assert!(preview.contains("+vm.swappiness = 180"), "{preview}");
+
+    // Once reverted, the snapshot has nothing left to restore.
+    snapshot::revert(&ctx, &second.id).unwrap().unwrap();
+    assert!(snapshot::restore_ops(&ctx, &second).unwrap().is_empty());
+    assert!(snapshot::revert(&ctx, &second.id).unwrap().is_none());
 }
 
 #[test]

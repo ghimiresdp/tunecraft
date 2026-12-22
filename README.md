@@ -28,6 +28,7 @@ tune set memory.swappiness=180 --dry-run
 sudo tune set memory.swappiness=180 memory.page_cluster=0
 sudo tune apply                        # re-apply managed settings, fix drift
 tune snapshots
+tune revert --dry-run                  # preview the undo as a diff
 sudo tune revert                       # undo the last change
 tune info                              # system, zram, version (alias: about)
 ```

@@ -65,6 +65,9 @@ enum Command {
     /// Restore a snapshot (the latest if no id is given).
     Revert {
         id: Option<String>,
+        /// Show what would be restored, as a diff, without restoring it.
+        #[arg(long)]
+        dry_run: bool,
         #[arg(short, long)]
         yes: bool,
     },
@@ -115,7 +118,7 @@ fn run() -> Result<()> {
             let plan = planner::plan(&ctx, &registry, &State::load(&ctx)?, &[])?;
             execute(&ctx, &plan, dry_run, yes, json)
         }
-        Command::Revert { id, yes } => revert(&ctx, id, yes),
+        Command::Revert { id, dry_run, yes } => revert(&ctx, id, dry_run, yes, json),
         Command::Snapshots => snapshots(&ctx, json),
         Command::Info => info(&ctx, json),
     }
@@ -266,35 +269,46 @@ fn execute(ctx: &Ctx, plan: &Plan, dry_run: bool, yes: bool, json: bool) -> Resu
     Ok(())
 }
 
-fn revert(ctx: &Ctx, id: Option<String>, yes: bool) -> Result<()> {
+fn revert(ctx: &Ctx, id: Option<String>, dry_run: bool, yes: bool, json: bool) -> Result<()> {
     let target = match id {
         Some(id) => snapshot::load(ctx, &id)?,
         None => snapshot::list(ctx)?
             .pop()
             .context("there are no snapshots to revert to")?,
     };
-    println!("Snapshot {} ({}) restores:", target.id, target.label);
-    for file in &target.files {
-        let what = if file.backup.is_some() {
-            "restore"
-        } else {
-            "remove"
-        };
-        println!("  {what} {}", file.path.display());
+    let ops = snapshot::restore_ops(ctx, &target)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "snapshot": target, "ops": ops }))?
+        );
+    } else if ops.is_empty() {
+        println!(
+            "Nothing to restore: the system already matches snapshot {}.",
+            target.id
+        );
+    } else {
+        println!("Snapshot {} ({}) restores:", target.id, target.label);
+        for op in &ops {
+            for line in planner::describe(ctx, op)?.lines() {
+                println!("  {line}");
+            }
+        }
     }
-    for param in &target.params {
-        println!("  set {} to {}", param.path.display(), param.previous);
+    if dry_run || ops.is_empty() {
+        return Ok(());
     }
     require_root(ctx)?;
     if !yes && !confirm("Revert?")? {
         eprintln!("Not reverted.");
         return Ok(());
     }
-    let before = snapshot::revert(ctx, &target.id)?;
-    eprintln!(
-        "Reverted. The state before this revert is snapshot {}.",
-        before.id
-    );
+    if let Some(before) = snapshot::revert(ctx, &target.id)? {
+        eprintln!(
+            "Reverted. The state before this revert is snapshot {}.",
+            before.id
+        );
+    }
     Ok(())
 }
 
