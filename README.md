@@ -47,7 +47,10 @@ cp -r crates/core/tests/fixtures/ubuntu-zram /tmp/fake-root
 cargo run -- --root /tmp/fake-root status
 ```
 
-Requires Rust 1.88+. See [ARCHITECTURE.md](ARCHITECTURE.md).
+Requires Rust 1.88+. To try a build on a real system, `scripts/vm-install.sh`
+installs it in a Multipass VM. See [CONTRIBUTING.md](CONTRIBUTING.md) for the
+prerequisites, the VM workflow and how to send changes, and
+[ARCHITECTURE.md](ARCHITECTURE.md) for the design.
 
 ## License
 
