@@ -9,8 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::ctx::Ctx;
 use crate::error::{Error, Result};
-use crate::executor::{remove_if_exists, write_atomic};
+use crate::executor::{self, remove_if_exists, write_atomic};
 use crate::model::Op;
+use crate::planner;
 
 pub const SNAPSHOT_DIR: &str = "/var/lib/tunecraft/snapshots";
 
@@ -105,45 +106,89 @@ pub fn create(ctx: &Ctx, ops: &[Op], label: &str) -> Result<Manifest> {
     Ok(manifest)
 }
 
-/// Put files and kernel values back as they were when the snapshot was taken.
-pub fn restore(ctx: &Ctx, manifest: &Manifest) -> Result<()> {
-    let files_dir = ctx.path(SNAPSHOT_DIR).join(&manifest.id).join("files");
+/// The ops that put files and kernel values back as they were when the
+/// snapshot was taken, leaving out any that would change nothing. Show them
+/// with [`planner::describe`](crate::planner::describe) to preview a revert.
+pub fn restore_ops(ctx: &Ctx, manifest: &Manifest) -> Result<Vec<Op>> {
+    let files_dir = PathBuf::from(SNAPSHOT_DIR).join(&manifest.id).join("files");
+    let mut ops = Vec::new();
     for file in &manifest.files {
-        let target = ctx.path(&file.path);
-        match &file.backup {
+        ops.push(match &file.backup {
             Some(name) => {
                 let copy = files_dir.join(name);
-                let data = fs::read(&copy).map_err(|e| Error::io(&copy, e))?;
-                write_atomic(&target, &data).map_err(|e| Error::io(&file.path, e))?;
+                let contents = ctx.read(&copy)?.ok_or_else(|| {
+                    Error::State(format!(
+                        "snapshot {} lost its copy of {} ({})",
+                        manifest.id,
+                        file.path.display(),
+                        copy.display()
+                    ))
+                })?;
+                Op::WriteFile {
+                    path: file.path.clone(),
+                    contents,
+                }
             }
-            None => remove_if_exists(&target).map_err(|e| Error::io(&file.path, e))?,
+            None => Op::RemoveFile {
+                path: file.path.clone(),
+            },
+        });
+    }
+    ops.extend(manifest.params.iter().map(|param| Op::WriteKernelParam {
+        path: param.path.clone(),
+        value: param.previous.clone(),
+    }));
+
+    let mut needed = Vec::with_capacity(ops.len());
+    for op in ops {
+        if !planner::is_noop(ctx, &op)? {
+            needed.push(op);
         }
     }
-    for param in &manifest.params {
-        fs::write(ctx.path(&param.path), &param.previous).map_err(|e| Error::io(&param.path, e))?;
+    Ok(needed)
+}
+
+/// Put files and kernel values back as they were when the snapshot was taken.
+pub fn restore(ctx: &Ctx, manifest: &Manifest) -> Result<()> {
+    for op in restore_ops(ctx, manifest)? {
+        run_restore_op(ctx, &op)?;
     }
     Ok(())
 }
 
+fn run_restore_op(ctx: &Ctx, op: &Op) -> Result<()> {
+    match op {
+        Op::WriteFile { path, contents } => {
+            write_atomic(&ctx.path(path), contents.as_bytes()).map_err(|e| Error::io(path, e))
+        }
+        Op::RemoveFile { path } => {
+            remove_if_exists(&ctx.path(path)).map_err(|e| Error::io(path, e))
+        }
+        Op::WriteKernelParam { path, value } => {
+            fs::write(ctx.path(path), value).map_err(|e| Error::io(path, e))
+        }
+        Op::Run { .. } => unreachable!("restore_ops never runs programs"),
+    }
+}
+
 /// Restore a snapshot, first taking a new snapshot so the revert itself can
-/// be undone. Returns that new snapshot.
-pub fn revert(ctx: &Ctx, id: &str) -> Result<Manifest> {
+/// be undone. Returns that new snapshot, or `None` if the system already
+/// matches the snapshot and nothing was changed.
+pub fn revert(ctx: &Ctx, id: &str) -> Result<Option<Manifest>> {
     let target = load(ctx, id)?;
-    // Describe the same paths as ops so `create` captures their current state.
-    let mut touched: Vec<Op> = target
-        .files
-        .iter()
-        .map(|f| Op::RemoveFile {
-            path: f.path.clone(),
-        })
-        .collect();
-    touched.extend(target.params.iter().map(|p| Op::WriteKernelParam {
-        path: p.path.clone(),
-        value: String::new(),
-    }));
-    let before = create(ctx, &touched, &format!("before revert to {id}"))?;
-    restore(ctx, &target)?;
-    Ok(before)
+    let ops = restore_ops(ctx, &target)?;
+    if ops.is_empty() {
+        return Ok(None);
+    }
+    // A manifest is only data on disk: hold it to the same allowlist as a plan.
+    for op in &ops {
+        executor::validate(op)?;
+    }
+    let before = create(ctx, &ops, &format!("before revert to {id}"))?;
+    for op in &ops {
+        run_restore_op(ctx, op)?;
+    }
+    Ok(Some(before))
 }
 
 pub fn load(ctx: &Ctx, id: &str) -> Result<Manifest> {

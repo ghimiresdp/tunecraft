@@ -11,6 +11,8 @@ license = "Apache-2.0"
 [workspace.dependencies]
 tunecraft-core = { path = "crates/core" }
 tunecraft-tui = { path = "crates/tui" }
+anstream = "1.0.1"
+anstyle = "1.0.15"
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 ratatui = { version = "0.30.2", features = ["unstable-rendered-line-info"] }

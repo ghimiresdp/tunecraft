@@ -124,7 +124,8 @@ pub fn plan(ctx: &Ctx, registry: &Registry, current: &State, changes: &[Change])
     })
 }
 
-fn is_noop(ctx: &Ctx, op: &Op) -> Result<bool> {
+/// Whether the op would leave the system as it is.
+pub(crate) fn is_noop(ctx: &Ctx, op: &Op) -> Result<bool> {
     Ok(match op {
         Op::WriteFile { path, contents } => ctx.read(path)?.as_deref() == Some(contents.as_str()),
         Op::RemoveFile { path } => !ctx.exists(path),

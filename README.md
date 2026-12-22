@@ -28,13 +28,15 @@ tune set memory.swappiness=180 --dry-run
 sudo tune set memory.swappiness=180 memory.page_cluster=0
 sudo tune apply                        # re-apply managed settings, fix drift
 tune snapshots
+tune revert --dry-run                  # preview the undo as a diff
 sudo tune revert                       # undo the last change
 tune info                              # system, zram, version (alias: about)
 ```
 
-Every command takes `--json`. `--root <dir>` runs against a copy of a system
-(for example a test fixture) instead of `/`; it needs no root and only prints
-the commands it would run.
+Every command takes `--json`. Diffs are coloured on a terminal; `--color
+always|never` overrides that, and `NO_COLOR` turns it off. `--root <dir>` runs
+against a copy of a system (for example a test fixture) instead of `/`; it needs
+no root and only prints the commands it would run.
 
 ## Development
 
