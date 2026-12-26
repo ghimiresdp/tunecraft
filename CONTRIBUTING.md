@@ -37,13 +37,32 @@ cargo fmt --all --check
 ## Running against a fake root
 
 `--root <dir>` runs `tune` against a copy of a system instead of `/`. It needs
-no root and runs no programs, only prints them:
+no root and runs no programs, only prints them. Changes go to the copy.
+
+[`scripts/fake-root.sh`](scripts/fake-root.sh) makes one in `./tmp/fake`,
+which git ignores:
 
 ```sh
-cp -r crates/core/tests/fixtures/ubuntu-zram /tmp/fake-root
-cargo run -- --root /tmp/fake-root status
-cargo run -- --root /tmp/fake-root set memory.swappiness=180 --dry-run
+scripts/fake-root.sh                  # copy the ubuntu-zram test fixture
+scripts/fake-root.sh -f alpine-openrc # another fixture (--list shows them)
+scripts/fake-root.sh --host           # copy what Tunecraft reads here
+scripts/fake-root.sh --host tmp/mine  # into another folder
+
+cargo run -- --root tmp/fake status
+cargo run -- --root tmp/fake set memory.swappiness=180 --dry-run
 ```
+
+`--host` only reads, needs no root and changes nothing on the machine. It
+copies the files Tunecraft reads and nothing else: `/etc/os-release`, the
+`vm.*` values and a few other `/proc` files, every `sysctl.d` folder, and
+Tunecraft's own state and snapshots if there are any. Paths that Tunecraft
+only checks for, like `/run/systemd/system`, become empty placeholders.
+`tune status` on the copy matches `tune status` on the machine.
+
+Running the script again resets the folder. It only ever deletes a folder it
+made, which it marks with a `.tunecraft-fake-root` file. The fixtures are
+small on purpose: the tests use them, so a fixture fake root shows `-` for
+values it leaves out.
 
 ## Testing in a VM
 

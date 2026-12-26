@@ -43,8 +43,8 @@ no root and only prints the commands it would run.
 ```sh
 cargo test --workspace
 cargo clippy --workspace --all-targets
-cp -r crates/core/tests/fixtures/ubuntu-zram /tmp/fake-root
-cargo run -- --root /tmp/fake-root status
+scripts/fake-root.sh             # fake root in ./tmp/fake; --host copies yours
+cargo run -- --root tmp/fake status
 ```
 
 Requires Rust 1.88+. To try a build on a real system, `scripts/vm-install.sh`
