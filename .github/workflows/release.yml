@@ -20,6 +20,11 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
 
+# Naming bash turns on pipefail, so a failure inside a pipe stops the job.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   version:
     name: Check the version
@@ -76,7 +81,7 @@ jobs:
         run: |
           bin="target/$TARGET/release/tune"
           file "$bin"
-          if readelf --program-headers "$bin" | grep -q INTERP; then
+          if [[ "$(readelf --program-headers "$bin")" == *INTERP* ]]; then
             echo "::error::the binary is not static"
             exit 1
           fi

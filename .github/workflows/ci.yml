@@ -14,6 +14,11 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
 
+# Naming bash turns on pipefail, so a failure inside a pipe stops the job.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   test:
     name: Format, lint and test
