@@ -1,5 +1,8 @@
 # Tunecraft
 
+[![CI](https://github.com/ghimiresdp/tunecraft/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ghimiresdp/tunecraft/actions/workflows/ci.yml)
+[![Release](https://github.com/ghimiresdp/tunecraft/actions/workflows/release.yml/badge.svg?event=push)](https://github.com/ghimiresdp/tunecraft/actions/workflows/release.yml)
+
 Tune your Linux system from one place: zram, sysctl, I/O, CPU and more.
 Preview every change as a diff, apply it safely, revert in one step.
 
