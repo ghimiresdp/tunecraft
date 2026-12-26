@@ -7,10 +7,14 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
+repository = "https://github.com/ghimiresdp/tunecraft"
 
 [workspace.dependencies]
-tunecraft-core = { path = "crates/core" }
-tunecraft-tui = { path = "crates/tui" }
+# The crates are released together, so each needs exactly its own version. Bump
+# these with `workspace.package.version`.
+tunecraft-core = { version = "=0.1.0", path = "crates/core" }
+tunecraft-tui = { version = "=0.1.0", path = "crates/tui" }
+
 anstream = "1.0.1"
 anstyle = "1.0.15"
 anyhow = "1.0.105"

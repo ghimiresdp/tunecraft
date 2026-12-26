@@ -70,7 +70,7 @@ prepare_dir() {
 }
 
 from_fixture() {
-    cp -r "$fixtures/$fixture/." "$dir/"
+    cp -R "$fixtures/$fixture/." "$dir/"
 }
 
 # Copy one file's contents to the same path under DIR. Uses `cat`, which
@@ -163,7 +163,7 @@ from_host() {
     copy_file /etc/tunecraft/state.toml
     if [[ -d /var/lib/tunecraft/snapshots ]]; then
         mkdir -p -- "$dir/var/lib/tunecraft"
-        cp -r /var/lib/tunecraft/snapshots "$dir/var/lib/tunecraft/" ||
+        cp -R /var/lib/tunecraft/snapshots "$dir/var/lib/tunecraft/" ||
             printf 'warning: could not copy every snapshot\n' >&2
     fi
 }

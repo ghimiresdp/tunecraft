@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  # The release workflow runs these checks on the tag before publishing.
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Naming bash turns on pipefail, so a failure inside a pipe stops the job.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: Format, lint and test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust (stable)
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-test-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-test-
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Lint the scripts
+        run: shellcheck scripts/*.sh
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run the tests
+        run: cargo test --workspace --locked
+
+  msrv:
+    name: Build with the oldest supported Rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the Rust version from Cargo.toml
+        run: |
+          version="$(cargo metadata --no-deps --format-version 1 |
+            jq -r '.packages[] | select(.name == "tunecraft").rust_version')"
+          rustup toolchain install "$version" --profile minimal
+          rustup default "$version"
+
+      - name: Check the workspace
+        run: cargo check --workspace --locked
+
+  package:
+    name: Package the crates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust (stable)
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      # Builds each crate from the files that would be uploaded to crates.io.
+      - name: Package and build the crates
+        run: cargo package --workspace --locked

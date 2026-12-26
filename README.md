@@ -17,6 +17,41 @@ for this machine. It warns when another config file overrides it.
 > other init systems are detected and shown read-only. See the roadmap in
 > [ARCHITECTURE.md](ARCHITECTURE.md).
 
+## Installation
+
+This installs the latest release, or updates to it, on any x86_64 or arm64
+Linux. It needs no Rust:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ghimiresdp/tunecraft/main/scripts/install.sh | sh
+```
+
+[The script](scripts/install.sh) downloads a static binary, checks it against
+the release's SHA-256 checksums and puts it in `/usr/local/bin`, where `sudo`
+finds it too. `sudo` asks for your password if that folder needs root. Two
+variables change what it does:
+
+```sh
+# a certain version, in another folder
+curl -fsSL https://raw.githubusercontent.com/ghimiresdp/tunecraft/main/scripts/install.sh |
+  TUNE_VERSION=v0.1.0 TUNE_INSTALL_DIR=~/.local/bin sh
+```
+
+You can also download the archive for your machine from the
+[releases](https://github.com/ghimiresdp/tunecraft/releases) yourself, or build
+the crate with Rust 1.88+:
+
+```sh
+cargo install tunecraft
+```
+
+`sudo` often does not search `~/.cargo/bin` or `~/.local/bin`. If `sudo tune`
+is not found, use `sudo "$(command -v tune)"`; the TUI does this by itself.
+
+To uninstall, run `sudo rm /usr/local/bin/tune`. That keeps the settings you
+changed. If you want the old values back, first undo your changes with
+`sudo tune revert <id>`; `tune snapshots` lists the ids.
+
 ## Usage
 
 Tunecraft installs one command, `tune`. (Not to be confused with Red Hat's

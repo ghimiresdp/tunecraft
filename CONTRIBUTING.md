@@ -34,6 +34,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 ```
 
+GitHub Actions runs them on every pull request, along with `shellcheck` on the
+scripts, a build with the oldest supported Rust and a packaging test of the
+crates.
+
 ## Running against a fake root
 
 `--root <dir>` runs `tune` against a copy of a system instead of `/`. It needs
@@ -156,3 +160,46 @@ cargo build --release --target x86_64-unknown-linux-musl
   never write files or run programs themselves.
 - Report security problems privately, as [SECURITY.md](SECURITY.md) describes,
   not in a public issue.
+
+## Releasing
+
+For maintainers. The three crates share one version and are released together.
+
+1. In the root [`Cargo.toml`](Cargo.toml), set the new version in
+   `workspace.package.version` and in the `tunecraft-core` and `tunecraft-tui`
+   dependencies. Run `cargo check` to update `Cargo.lock`, and merge the
+   change into `main`.
+2. Tag that commit and push the tag:
+
+   ```sh
+   git switch main && git pull
+   git tag v0.2.0
+   git push origin v0.2.0
+   ```
+
+The [release workflow](.github/workflows/release.yml) then checks that the tag
+matches the version, runs the checks above, builds static binaries for x86_64
+and arm64, publishes the crates, creates the GitHub release, and runs the
+install script against it. A version on crates.io can never be replaced, only
+yanked. If a job fails, fix the cause and re-run the failed jobs; crates that
+are already uploaded are skipped.
+
+A tag with a suffix, such as `v0.2.0-rc.1`, becomes a pre-release, which the
+install script does not pick unless asked.
+
+### Before the first release
+
+The workflow signs in to crates.io with
+[trusted publishing](https://crates.io/docs/trusted-publishing), so the
+repository stores no token. That can only be set up for crates that exist, so
+the first version is uploaded by hand:
+
+1. Make the repository public. The install script and the images in the crate's
+   README do not work while it is private.
+2. From an up-to-date `main`, run `cargo login`, then
+   `cargo publish --workspace --dry-run`, then `cargo publish --workspace`.
+3. On crates.io, open **Settings → Trusted Publishing** of `tunecraft`,
+   `tunecraft-core` and `tunecraft-tui`, and add the GitHub repository
+   `ghimiresdp/tunecraft` with the workflow file `release.yml`.
+4. Tag the version as above. The workflow skips the uploaded crates and creates
+   the GitHub release.

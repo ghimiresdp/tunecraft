@@ -5,6 +5,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["linux", "sysctl", "tuning", "performance", "systemd"]
+categories = ["os::linux-apis", "config"]
+# Cargo leaves the fixtures' `.keep` files out, and the tests fail without them.
+exclude = ["tests/"]
 
 [dependencies]
 serde.workspace = true
