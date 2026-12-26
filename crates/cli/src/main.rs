@@ -284,18 +284,22 @@ fn execute(ctx: &Ctx, plan: &Plan, dry_run: bool, yes: bool, json: bool) -> Resu
         return Ok(());
     }
 
-    let runner: Box<dyn Runner> = if ctx.is_host() {
+    if let Some(snap) = executor::apply(ctx, plan, runner(ctx).as_ref())? {
+        eprintln!("Applied. Undo with `tune revert {}`.", snap.id);
+    }
+    Ok(())
+}
+
+/// Runs programs on the host; only prints them with `--root`.
+fn runner(ctx: &Ctx) -> Box<dyn Runner> {
+    if ctx.is_host() {
         Box::new(HostRunner)
     } else {
         Box::new(RecordingRunner {
             echo: true,
             ..Default::default()
         })
-    };
-    if let Some(snap) = executor::apply(ctx, plan, runner.as_ref())? {
-        eprintln!("Applied. Undo with `tune revert {}`.", snap.id);
     }
-    Ok(())
 }
 
 fn revert(ctx: &Ctx, id: Option<String>, dry_run: bool, yes: bool, json: bool) -> Result<()> {
@@ -328,7 +332,7 @@ fn revert(ctx: &Ctx, id: Option<String>, dry_run: bool, yes: bool, json: bool) -
         eprintln!("Not reverted.");
         return Ok(());
     }
-    if let Some(before) = snapshot::revert(ctx, &target.id)? {
+    if let Some(before) = snapshot::revert(ctx, &target.id, runner(ctx).as_ref())? {
         eprintln!(
             "Reverted. The state before this revert is snapshot {}.",
             before.id

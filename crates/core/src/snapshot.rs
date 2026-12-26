@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ctx::Ctx;
 use crate::error::{Error, Result};
-use crate::executor::{self, remove_if_exists, write_atomic};
+use crate::executor::{self, Runner, write_atomic};
 use crate::model::Op;
 use crate::planner;
 
@@ -148,33 +148,18 @@ pub fn restore_ops(ctx: &Ctx, manifest: &Manifest) -> Result<Vec<Op>> {
     Ok(needed)
 }
 
-/// Put files and kernel values back as they were when the snapshot was taken.
-pub fn restore(ctx: &Ctx, manifest: &Manifest) -> Result<()> {
+/// Put everything back as it was when the snapshot was taken.
+pub fn restore(ctx: &Ctx, manifest: &Manifest, runner: &dyn Runner) -> Result<()> {
     for op in restore_ops(ctx, manifest)? {
-        run_restore_op(ctx, &op)?;
+        executor::run_op(ctx, &op, runner)?;
     }
     Ok(())
-}
-
-fn run_restore_op(ctx: &Ctx, op: &Op) -> Result<()> {
-    match op {
-        Op::WriteFile { path, contents } => {
-            write_atomic(&ctx.path(path), contents.as_bytes()).map_err(|e| Error::io(path, e))
-        }
-        Op::RemoveFile { path } => {
-            remove_if_exists(&ctx.path(path)).map_err(|e| Error::io(path, e))
-        }
-        Op::WriteKernelParam { path, value } => {
-            fs::write(ctx.path(path), value).map_err(|e| Error::io(path, e))
-        }
-        Op::Run { .. } => unreachable!("restore_ops never runs programs"),
-    }
 }
 
 /// Restore a snapshot, first taking a new snapshot so the revert itself can
 /// be undone. Returns that new snapshot, or `None` if the system already
 /// matches the snapshot and nothing was changed.
-pub fn revert(ctx: &Ctx, id: &str) -> Result<Option<Manifest>> {
+pub fn revert(ctx: &Ctx, id: &str, runner: &dyn Runner) -> Result<Option<Manifest>> {
     let target = load(ctx, id)?;
     let ops = restore_ops(ctx, &target)?;
     if ops.is_empty() {
@@ -186,7 +171,7 @@ pub fn revert(ctx: &Ctx, id: &str) -> Result<Option<Manifest>> {
     }
     let before = create(ctx, &ops, &format!("before revert to {id}"))?;
     for op in &ops {
-        run_restore_op(ctx, op)?;
+        executor::run_op(ctx, op, runner)?;
     }
     Ok(Some(before))
 }

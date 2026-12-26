@@ -108,7 +108,7 @@ pub fn apply(ctx: &Ctx, plan: &Plan, runner: &dyn Runner) -> Result<Option<Manif
     for op in &plan.ops {
         if let Err(err) = run_op(ctx, op, runner) {
             // Best effort: the original error matters more than a restore error.
-            let _ = snapshot::restore(ctx, &manifest);
+            let _ = snapshot::restore(ctx, &manifest, runner);
             return Err(Error::RolledBack {
                 reason: err.to_string(),
                 snapshot: manifest.id,
@@ -118,7 +118,7 @@ pub fn apply(ctx: &Ctx, plan: &Plan, runner: &dyn Runner) -> Result<Option<Manif
     Ok(Some(manifest))
 }
 
-fn run_op(ctx: &Ctx, op: &Op, runner: &dyn Runner) -> Result<()> {
+pub(crate) fn run_op(ctx: &Ctx, op: &Op, runner: &dyn Runner) -> Result<()> {
     match op {
         Op::WriteFile { path, contents } => {
             write_atomic(&ctx.path(path), contents.as_bytes()).map_err(|e| Error::io(path, e))
