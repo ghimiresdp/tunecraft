@@ -111,26 +111,31 @@ guest_arch="$(multipass exec "$vm" -- uname -m)"
     die "$vm is $guest_arch but this machine builds $host_arch"
 
 # The binary links against the host's glibc, so the guest's must not be older.
-glibc_version() { "$@" ldd --version | awk 'NR == 1 { print $NF }'; }
+# Prints nothing where there is no glibc (a musl host builds static binaries).
+glibc_version() {
+    { "$@" ldd --version 2>/dev/null || true; } | awk 'NR == 1 && tolower($0) ~ /libc/ { print $NF }'
+}
 host_glibc="$(glibc_version)"
 guest_glibc="$(glibc_version multipass exec "$vm" --)"
-if [[ "$(printf '%s\n%s\n' "$host_glibc" "$guest_glibc" | sort -V | head -n1)" != "$host_glibc" ]]; then
+if [[ -n "$host_glibc" && -n "$guest_glibc" ]] &&
+    [[ "$(printf '%s\n%s\n' "$host_glibc" "$guest_glibc" | sort -V | head -n1)" != "$host_glibc" ]]; then
     die "$vm has glibc $guest_glibc, older than this machine's $host_glibc; use a newer image"
 fi
 
 say "Building tune ($profile)"
-if [[ "$profile" == release ]]; then
-    cargo build --locked --release --bin tune
-else
-    cargo build --locked --bin tune
-fi
-binary="$repo/target/$profile/tune"
+build=(cargo build --locked --bin tune --message-format=json-render-diagnostics)
+[[ "$profile" == release ]] && build+=(--release)
+# Ask cargo where it put the binary: CARGO_TARGET_DIR or `build.target-dir`
+# can move it out of ./target, which may still hold an older build.
+binary="$("${build[@]}" | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -n1)"
+[[ -n "$binary" && -x "$binary" ]] || die "cargo did not say where it built tune"
 
 commit="$(git -C "$repo" describe --always --dirty 2>/dev/null || echo unknown)"
 staged="/home/ubuntu/tune-$commit"
 
 say "Installing $commit into $vm"
-multipass transfer "$binary" "$vm:$staged"
+# Through stdin: the Multipass snap cannot read files outside the home folder.
+multipass transfer - "$vm:$staged" <"$binary"
 multipass exec "$vm" -- bash -c "
     set -e
     if [[ -e $GUEST_BIN ]]; then sudo cp -p $GUEST_BIN $GUEST_BIN.old; fi

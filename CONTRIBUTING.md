@@ -20,9 +20,6 @@ how to send it.
   multipass version
   ```
 
-  The snap can read files only under your home folder, so keep the checkout
-  there.
-
 The unit tests and fake-root runs need only Rust. The VM is for checking what
 a fake root cannot: real `/proc/sys` writes, `systemd-sysctl` at boot, and
 reboots.
