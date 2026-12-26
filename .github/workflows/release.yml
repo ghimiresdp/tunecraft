@@ -160,14 +160,20 @@ jobs:
     env:
       TAG: ${{ needs.version.outputs.tag }}
     steps:
+      - uses: actions/checkout@v7
+
       - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
 
-      - name: Write the checksums
-        working-directory: dist
-        run: sha256sum -- *.tar.gz | tee SHA256SUMS
+      # The README installs from releases/latest/download/install.sh, so every
+      # release needs the script, under this name.
+      - name: Add the install script and the checksums
+        run: |
+          cp scripts/install.sh dist/
+          cd dist
+          sha256sum -- *.tar.gz install.sh | tee SHA256SUMS
 
       - name: Create the release
         env:
@@ -191,5 +197,5 @@ jobs:
     steps:
       - name: Run the install script as a user would
         run: |
-          curl -fsSL "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$TUNE_VERSION/scripts/install.sh" | sh
+          curl -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/download/$TUNE_VERSION/install.sh" | sh
           [[ "$(tune --version)" == "tune ${TUNE_VERSION#v}" ]]

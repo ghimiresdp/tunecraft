@@ -179,10 +179,10 @@ For maintainers. The three crates share one version and are released together.
 
 The [release workflow](.github/workflows/release.yml) then checks that the tag
 matches the version, runs the checks above, builds static binaries for x86_64
-and arm64, publishes the crates, creates the GitHub release, and runs the
-install script against it. A version on crates.io can never be replaced, only
-yanked. If a job fails, fix the cause and re-run the failed jobs; crates that
-are already uploaded are skipped.
+and arm64, publishes the crates, creates the GitHub release with the binaries
+and the install script, and runs that script. A version on crates.io can never
+be replaced, only yanked. If a job fails, fix the cause and re-run the failed
+jobs; crates that are already uploaded are skipped.
 
 A tag with a suffix, such as `v0.2.0-rc.1`, becomes a pre-release, which the
 install script does not pick unless asked.
