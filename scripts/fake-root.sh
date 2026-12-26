@@ -157,6 +157,22 @@ from_host() {
         copy_folder "$link/systemd/zram-generator.conf.d"
     done
 
+    # fstrim: its timer, what enables it, and which disks support TRIM.
+    mark /run/systemd/container
+    for link in /etc /run /usr/local/lib /usr/lib /lib; do
+        link+=/systemd/system
+        copy_file "$link/fstrim.timer"
+        # A masked unit links to /dev/null, which reads as an empty file.
+        [[ "$(readlink "$link/fstrim.timer")" != /dev/null ]] ||
+            mark "$link/fstrim.timer"
+        for target in "$link"/*.{wants,requires,upholds}; do
+            mark "$target/fstrim.timer"
+        done
+    done
+    for link in /sys/block/*; do
+        copy_file "$link/queue/discard_max_bytes"
+    done
+
     # Settings: running values, and the config files that set them at boot.
     for link in swappiness vfs_cache_pressure dirty_background_ratio \
         dirty_ratio page-cluster; do
