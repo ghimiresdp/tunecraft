@@ -12,10 +12,17 @@ For every setting it shows the **running** value, the value **saved** for the
 next boot (and which file sets it), the **default**, and a **recommendation**
 for this machine. It warns when another config file overrides it.
 
-> **Status:** early development. The memory module (swappiness, cache
-> pressure, dirty-page limits, swap read-ahead) works on systemd distros;
-> other init systems are detected and shown read-only. See the roadmap in
-> [ARCHITECTURE.md](ARCHITECTURE.md).
+> [!WARNING]
+>
+> **Tunecraft is in active development, and some features may be broken or
+> incomplete.** Commands, file formats and settings can still change between
+> releases. Preview changes with `--dry-run`, and try it on a test machine or VM
+> before using it on a system you depend on.
+
+What works today: the memory module (swappiness, cache pressure, dirty-page
+limits, swap read-ahead) on distros with systemd. Other init systems are
+detected and shown read-only. The roadmap in
+[ARCHITECTURE.md](ARCHITECTURE.md#roadmap) lists what comes next.
 
 ## Installation
 
@@ -120,19 +127,53 @@ The colours are `background`, `text`, `muted`, `border`, `accent`, `on_accent`,
 `--theme` ignores this file. Terminals that do not set `COLORTERM=truecolor` get the nearest of
 256 colours.
 
-## Development
+## Contributing
+
+Tunecraft is a young project, and help is very welcome. If you find it useful,
+please consider contributing; you do not need to write Rust to make a
+difference:
+
+- **Try it on your distro** and
+  [report what breaks](https://github.com/ghimiresdp/tunecraft/issues/new/choose)
+  or is confusing. Reports from distros other than Ubuntu help most.
+- **Suggest a setting or module** you miss, or a better recommendation for an
+  existing one, ideally with a link to the reasoning behind it.
+- **Improve the docs**, even if it is only a typo.
+- **Pick something from the [roadmap](ARCHITECTURE.md#roadmap)**, or fix a bug.
+  For larger changes, please open an issue first, so we can agree on the
+  approach before you spend time on it.
+
+Thank you to everyone who reports, tests, reviews or sends a change.
+
+### Notes for developers
 
 ```sh
-cargo test --workspace
-cargo clippy --workspace --all-targets
+git clone https://github.com/ghimiresdp/tunecraft.git
+cd tunecraft
 scripts/fake-root.sh             # fake root in ./tmp/fake; --host copies yours
-cargo run -- --root tmp/fake status
+cargo run -- --root tmp/fake     # the TUI on it; add `status` etc. for the CLI
 ```
 
-Requires Rust 1.88+. To try a build on a real system, `scripts/vm-install.sh`
-installs it in a Multipass VM. See [CONTRIBUTING.md](CONTRIBUTING.md) for the
-prerequisites, the VM workflow and how to send changes, and
-[ARCHITECTURE.md](ARCHITECTURE.md) for the design.
+- You need Linux and Rust 1.88+. With `--root`, `tune` works on a copy of a
+  system: it needs no root and cannot change your machine.
+- The code is three crates: `core` (settings, planning, applying), `tui` and
+  `cli`. Read [ARCHITECTURE.md](ARCHITECTURE.md) before changing `core`.
+- Modules only read the system and return what they want changed. They never
+  write files or run programs themselves, which keeps every change
+  previewable, tested and reversible.
+- To try a build on a real system, `scripts/vm-install.sh` installs it in a
+  Multipass VM.
+- Before opening a pull request, run what CI runs:
+
+  ```sh
+  cargo fmt --all --check
+  cargo clippy --workspace --all-targets -- -D warnings
+  cargo test --workspace
+  ```
+
+[CONTRIBUTING.md](CONTRIBUTING.md) has the details: prerequisites, testing in a
+VM and how to send a change. Please report security problems privately, as
+[SECURITY.md](SECURITY.md) describes.
 
 ## License
 

@@ -5,9 +5,13 @@ Preview every change as a diff, apply it safely, revert in one step.
 
 ![The Tunecraft TUI: memory settings with their current, saved, default and recommended values](https://raw.githubusercontent.com/ghimiresdp/tunecraft/main/docs/images/main.png)
 
-> **Status:** early development. The memory module (swappiness, cache
-> pressure, dirty-page limits, swap read-ahead) works on systemd distros;
-> other init systems are detected and shown read-only.
+> **Warning:** Tunecraft is in active development, and some features may be
+> broken or incomplete. Preview changes with `--dry-run`, and try it on a test
+> machine or VM before using it on a system you depend on.
+
+What works today: the memory module (swappiness, cache pressure, dirty-page
+limits, swap read-ahead) on distros with systemd. Other init systems are
+detected and shown read-only.
 
 ## Install
 
@@ -39,6 +43,11 @@ sudo "$(command -v tune)" revert       # undo the last change
 
 See the [full documentation](https://github.com/ghimiresdp/tunecraft#readme) for
 every command, the themes and how to contribute.
+
+## Contributing
+
+Bug reports, ideas and pull requests are very welcome. Please see
+[Contributing](https://github.com/ghimiresdp/tunecraft#contributing) on GitHub.
 
 ## License
 
