@@ -44,6 +44,11 @@ sudo "$(command -v tune)" revert       # undo the last change
 See the [full documentation](https://github.com/ghimiresdp/tunecraft#readme) for
 every command, the themes and how to contribute.
 
+## Contributing
+
+Bug reports, ideas and pull requests are very welcome. Please see
+[Contributing](https://github.com/ghimiresdp/tunecraft#contributing) on GitHub.
+
 ## License
 
 Licensed under the Apache License, Version 2.0.
