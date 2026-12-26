@@ -19,8 +19,8 @@ flowchart TD
 
     subgraph plan ["planner::plan"]
         state["State<br/>wanted values"]
-        intent["Intent<br/>Sysctl, Sysfs, Service<br/>(init-neutral)"]
-        op["Op<br/>WriteFile, RemoveFile,<br/>WriteKernelParam, Run"]
+        intent["Intent<br/>Sysctl, Sysfs, Service, Zram<br/>(init-neutral)"]
+        op["Op<br/>WriteFile, RemoveFile,<br/>WriteKernelParam, Run, SetZram"]
         result["Plan"]
         state -->|"Module::intents"| intent
         intent -->|"Backend::lower"| op
@@ -62,6 +62,25 @@ The steps are in the docs of `crates/core/src/platform/mod.rs`.
 On a system without a backend, Tunecraft still reads every setting but refuses
 to change any of them (`Error::NoBackend`).
 
+## zram
+
+The zram module works through zram-generator, which creates `/dev/zram0` at boot
+from a main config file and drop-ins. Tunecraft writes one drop-in
+(`zram::DROP_IN`) and works out what the merged config leads to, so it can show
+the saved values and notice files that override it.
+
+`Op::SetZram` is to that file what `WriteKernelParam` is to a sysctl file: it
+makes the running device match. Restarting swap can go wrong, so:
+
+- The plan leaves the restart out, with a note, when what is swapped to zram
+  would not fit in available memory. The file is still written.
+- The backend finishes the reset of the device itself if needed. The unit's own
+  reset can fail with "busy" right after the swapoff, and `systemctl stop` does
+  not report it.
+- The executor compares the new device with the plan and rolls back if they
+  differ. zram-generator only logs a warning for an algorithm that the kernel
+  does not have.
+
 ## TUI apply
 
 The TUI normally runs as a regular user. To save an edit, it suspends itself,
@@ -74,8 +93,8 @@ TUI calls `executor::apply` itself.
 
 1. [x] Foundation: Ctx, platform detection, executor, snapshots, memory module,
        CLI, read-only TUI.
-2. [ ] zram, journald, fstrim modules (first use of `Service` intents; snapshots
-       must record service state).
+2. [ ] zram (done), journald, fstrim modules (first use of `Service` intents;
+       snapshots must record service state).
 3. [x] TUI editing and the sudo handoff.
 4. [ ] THP, I/O scheduler, CPU (read-only when TLP, power-profiles-daemon, tuned
        or auto-cpufreq is present), OOM.

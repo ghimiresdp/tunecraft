@@ -1,46 +1,24 @@
 //! End-to-end tests of read -> plan -> apply -> revert against fake roots.
 
-use std::fs;
-use std::path::{Path, PathBuf};
+mod common;
 
-use tempfile::TempDir;
+use std::fs;
+use std::path::PathBuf;
+
+use common::{plan_set, sandbox};
 use tunecraft_core::{
     Error,
     ctx::Ctx,
     executor::{self, RecordingRunner},
     model::{Op, SettingState, Value},
     modules::Registry,
-    planner::{self, Plan},
+    planner,
     platform::{self, InitSystem},
     snapshot,
     state::State,
 };
 
 const SYSCTL_FILE: &str = "/etc/sysctl.d/99-tunecraft.conf";
-
-/// Copy a fixture into a temp dir so tests can change it.
-fn sandbox(fixture: &str) -> (TempDir, Ctx) {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(fixture);
-    let dir = TempDir::new().unwrap();
-    copy_dir(&src, dir.path());
-    let ctx = Ctx::new(dir.path()).unwrap();
-    (dir, ctx)
-}
-
-fn copy_dir(from: &Path, to: &Path) {
-    fs::create_dir_all(to).unwrap();
-    for entry in fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_dir(&entry.path(), &target);
-        } else {
-            fs::copy(entry.path(), target).unwrap();
-        }
-    }
-}
 
 fn read_setting(ctx: &Ctx, key: &str) -> SettingState {
     let registry = Registry::builtin();
@@ -53,15 +31,6 @@ fn read_setting(ctx: &Ctx, key: &str) -> SettingState {
         .into_iter()
         .find(|s| s.key == key)
         .unwrap()
-}
-
-fn plan_set(ctx: &Ctx, assignments: &[&str]) -> Plan {
-    let registry = Registry::builtin();
-    let changes: Vec<_> = assignments
-        .iter()
-        .map(|a| planner::parse_assignment(&registry, a).unwrap())
-        .collect();
-    planner::plan(ctx, &registry, &State::load(ctx).unwrap(), &changes).unwrap()
 }
 
 #[test]
@@ -132,7 +101,7 @@ fn apply_is_idempotent_and_revert_restores_everything() {
     assert!(plan_set(&ctx, &[]).is_empty());
     assert!(runner.calls.borrow().is_empty());
 
-    snapshot::revert(&ctx, &snap.id).unwrap().unwrap();
+    snapshot::revert(&ctx, &snap.id, &runner).unwrap().unwrap();
     let reverted = read_setting(&ctx, "memory.swappiness");
     assert_eq!(reverted.current, Some(Value::Int(60)));
     assert_eq!(reverted.persisted, None);
@@ -176,9 +145,15 @@ fn revert_preview_shows_the_old_contents_and_skips_what_is_unchanged() {
     assert!(preview.contains("+vm.swappiness = 180"), "{preview}");
 
     // Once reverted, the snapshot has nothing left to restore.
-    snapshot::revert(&ctx, &second.id).unwrap().unwrap();
+    snapshot::revert(&ctx, &second.id, &runner)
+        .unwrap()
+        .unwrap();
     assert!(snapshot::restore_ops(&ctx, &second).unwrap().is_empty());
-    assert!(snapshot::revert(&ctx, &second.id).unwrap().is_none());
+    assert!(
+        snapshot::revert(&ctx, &second.id, &runner)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]

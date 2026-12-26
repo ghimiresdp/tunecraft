@@ -147,6 +147,16 @@ from_host() {
         mark "$link"
     done
 
+    # zram: the running device, and the config that sets it up at boot. The
+    # kernel command line can turn it off; keep only that part of it.
+    copy_file /sys/block/zram0/disksize
+    copy_file /sys/block/zram0/comp_algorithm
+    grep -oE '(^| )systemd\.zram[^ ]*' /proc/cmdline >"$dir/proc/cmdline" || true
+    for link in /usr/lib /usr/local/lib /etc /run; do
+        copy_file "$link/systemd/zram-generator.conf"
+        copy_folder "$link/systemd/zram-generator.conf.d"
+    done
+
     # Settings: running values, and the config files that set them at boot.
     for link in swappiness vfs_cache_pressure dirty_background_ratio \
         dirty_ratio page-cluster; do

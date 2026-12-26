@@ -5,7 +5,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-/// A setting value. Kept small on purpose; sizes and lists can come later.
+use crate::zram::ZramDevice;
+
+/// A setting value. Kept small on purpose; sizes are strings like `8G`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Value {
@@ -28,9 +30,19 @@ impl fmt::Display for Value {
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Kind {
-    Int { min: i64, max: i64 },
+    Int {
+        min: i64,
+        max: i64,
+    },
     Bool,
-    Choice { options: &'static [&'static str] },
+    Choice {
+        options: &'static [&'static str],
+    },
+    /// An amount of memory such as `8G`, or `off`.
+    Size {
+        min_mib: u64,
+        max_mib: u64,
+    },
 }
 
 impl Kind {
@@ -48,6 +60,7 @@ impl Kind {
                 _ => return Err(format!("`{raw}` is not on/off")),
             },
             Kind::Choice { .. } => Value::Str(raw.to_owned()),
+            Kind::Size { .. } => Value::Str(format_size(parse_size(raw)?)),
         };
         self.check(&value)?;
         Ok(value)
@@ -70,6 +83,15 @@ impl Kind {
                     Err(format!("`{s}` is not one of: {}", options.join(", ")))
                 }
             }
+            (Kind::Size { min_mib, max_mib }, Value::Str(s)) => match parse_size(s)? {
+                0 => Ok(()),
+                mib if (*min_mib..=*max_mib).contains(&mib) => Ok(()),
+                _ => Err(format!(
+                    "{s} is outside {}..={}",
+                    format_size(*min_mib),
+                    format_size(*max_mib)
+                )),
+            },
             (kind, value) => Err(format!("{value} is not a valid {}", kind.name())),
         }
     }
@@ -79,7 +101,41 @@ impl Kind {
             Kind::Int { .. } => "number",
             Kind::Bool => "on/off value",
             Kind::Choice { .. } => "choice",
+            Kind::Size { .. } => "size",
         }
+    }
+}
+
+/// Parse `8G`, `512M`, `1.5 GiB` or `off` into MiB. A bare number is refused,
+/// because config files and tools disagree on its unit.
+pub fn parse_size(raw: &str) -> Result<u64, String> {
+    let text = raw.trim().to_ascii_lowercase();
+    if text == "off" || text == "0" {
+        return Ok(0);
+    }
+    let split = text
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(split);
+    let bad = || format!("`{raw}` is not a size; use for example 8G, 512M or off");
+    let number: f64 = number.parse().map_err(|_| bad())?;
+    let mib = match unit.trim() {
+        "m" | "mb" | "mib" => number,
+        "g" | "gb" | "gib" => number * 1024.0,
+        "t" | "tb" | "tib" => number * 1024.0 * 1024.0,
+        "" => return Err(format!("`{raw}` needs a unit, for example {raw}M")),
+        _ => return Err(bad()),
+    };
+    // Not 0, which would mean `off`.
+    Ok((mib.round() as u64).max(1))
+}
+
+/// The shortest exact form: 8192 MiB -> `8G`, 1536 -> `1536M`, 0 -> `off`.
+pub fn format_size(mib: u64) -> String {
+    match mib {
+        0 => "off".into(),
+        mib if mib % 1024 == 0 => format!("{}G", mib / 1024),
+        mib => format!("{mib}M"),
     }
 }
 
@@ -164,6 +220,13 @@ pub enum Intent {
     Sysfs { path: PathBuf, value: String },
     /// Enable and start, or disable and stop, a service.
     Service { service: Service, enabled: bool },
+    /// The zram swap device. `None` leaves a value to the rest of the config;
+    /// a size of 0 turns zram off.
+    Zram {
+        size_mib: Option<u64>,
+        algorithm: Option<String>,
+        priority: Option<i64>,
+    },
 }
 
 /// A concrete step the executor runs. Plain data, so a plan can be shown,
@@ -187,6 +250,12 @@ pub enum Op {
         program: Program,
         args: Vec<String>,
     },
+    /// Restart the zram swap device with its saved config, or turn it off.
+    /// `device` is what that config creates, to tell whether a restart is
+    /// needed and whether it worked.
+    SetZram {
+        device: Option<ZramDevice>,
+    },
 }
 
 impl Op {
@@ -195,7 +264,7 @@ impl Op {
             Op::WriteFile { path, .. }
             | Op::RemoveFile { path }
             | Op::WriteKernelParam { path, .. } => Some(path),
-            Op::Run { .. } => None,
+            Op::Run { .. } | Op::SetZram { .. } => None,
         }
     }
 }
@@ -223,6 +292,36 @@ impl Program {
             Program::RcUpdate => "rc-update",
             Program::Sv => "sv",
             Program::Dinitctl => "dinitctl",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_are_normalized() {
+        let kind = Kind::Size {
+            min_mib: 64,
+            max_mib: 1024 * 1024,
+        };
+        let parse = |raw| kind.parse(raw).map(|value| value.to_string());
+        for (raw, expected) in [
+            ("8G", "8G"),
+            ("8 gib", "8G"),
+            ("8192M", "8G"),
+            ("1.5g", "1536M"),
+            ("1T", "1024G"),
+            ("0", "off"),
+            ("OFF", "off"),
+        ] {
+            assert_eq!(parse(raw).as_deref(), Ok(expected), "{raw}");
+        }
+        for raw in [
+            "", "8192", "G", "8X", "-1G", "1.2.3G", "1M", "2T", "0.0001M",
+        ] {
+            assert!(parse(raw).is_err(), "{raw}");
         }
     }
 }

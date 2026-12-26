@@ -264,8 +264,10 @@ fn execute(ctx: &Ctx, plan: &Plan, dry_run: bool, yes: bool, json: bool) -> Resu
     if plan.is_empty() {
         if json {
             println!("{}", serde_json::to_string_pretty(plan)?);
-        } else {
+        } else if plan.notes.is_empty() {
             println!("Nothing to do: the system already matches.");
+        } else {
+            print_notes(plan);
         }
         return Ok(());
     }
@@ -274,6 +276,7 @@ fn execute(ctx: &Ctx, plan: &Plan, dry_run: bool, yes: bool, json: bool) -> Resu
     } else {
         println!("Plan:");
         print_ops(ctx, &plan.ops)?;
+        print_notes(plan);
     }
     if dry_run {
         return Ok(());
@@ -284,18 +287,28 @@ fn execute(ctx: &Ctx, plan: &Plan, dry_run: bool, yes: bool, json: bool) -> Resu
         return Ok(());
     }
 
-    let runner: Box<dyn Runner> = if ctx.is_host() {
+    if let Some(snap) = executor::apply(ctx, plan, runner(ctx).as_ref())? {
+        eprintln!("Applied. Undo with `tune revert {}`.", snap.id);
+    }
+    Ok(())
+}
+
+/// Runs programs on the host; only prints them with `--root`.
+fn runner(ctx: &Ctx) -> Box<dyn Runner> {
+    if ctx.is_host() {
         Box::new(HostRunner)
     } else {
         Box::new(RecordingRunner {
             echo: true,
             ..Default::default()
         })
-    };
-    if let Some(snap) = executor::apply(ctx, plan, runner.as_ref())? {
-        eprintln!("Applied. Undo with `tune revert {}`.", snap.id);
     }
-    Ok(())
+}
+
+fn print_notes(plan: &Plan) {
+    for note in &plan.notes {
+        println!("Note: {note}");
+    }
 }
 
 fn revert(ctx: &Ctx, id: Option<String>, dry_run: bool, yes: bool, json: bool) -> Result<()> {
@@ -328,7 +341,7 @@ fn revert(ctx: &Ctx, id: Option<String>, dry_run: bool, yes: bool, json: bool) -
         eprintln!("Not reverted.");
         return Ok(());
     }
-    if let Some(before) = snapshot::revert(ctx, &target.id)? {
+    if let Some(before) = snapshot::revert(ctx, &target.id, runner(ctx).as_ref())? {
         eprintln!(
             "Reverted. The state before this revert is snapshot {}.",
             before.id

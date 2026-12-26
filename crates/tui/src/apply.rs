@@ -95,8 +95,13 @@ fn assignments(plan: &Plan) -> Vec<String> {
 }
 
 fn saved(plan: &Plan) -> String {
-    format!(
+    let mut text = format!(
         "Saved {}. Undo with `tune revert`.",
         assignments(plan).join(" ")
-    )
+    );
+    for note in &plan.notes {
+        text.push(' ');
+        text.push_str(note);
+    }
+    text
 }

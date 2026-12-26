@@ -335,7 +335,10 @@ impl App {
         match editor.plan(ctx, registry) {
             Ok(plan) if plan.is_empty() => {
                 self.editor = None;
-                self.message = Some("Nothing to do: the system already matches.".into());
+                self.message = Some(match plan.notes.first() {
+                    Some(note) => note.clone().into(),
+                    None => "Nothing to do: the system already matches.".into(),
+                });
             }
             Ok(plan) => return Action::Apply(plan),
             Err(err) => editor.fail(err),
@@ -895,6 +898,7 @@ fn accepted(kind: &Kind) -> String {
         Kind::Int { min, max } => format!("a whole number from {min} to {max}"),
         Kind::Bool => "on or off".into(),
         Kind::Choice { options } => format!("one of: {}", options.join(", ")),
+        Kind::Size { .. } => "a size such as 8G or 512M, or off".into(),
     }
 }
 
@@ -988,6 +992,10 @@ mod tests {
         assert_eq!(bar(&mut app, Color::Cyan), ["Memory"]);
         assert!(memory.contains("Swappiness"), "{memory}");
 
+        app.step(1);
+        assert_eq!(bar(&mut app, Color::Cyan), ["zram (n/a)"]);
+        assert!(screen(&mut app, 110, 30).contains("needs package"));
+
         app.step(1); // Wraps back to About.
         assert_eq!(bar(&mut app, Color::Cyan), ["About"]);
 
@@ -1021,6 +1029,39 @@ mod tests {
         assert!(bottom.contains("Snapshots"), "{bottom}");
         assert!(bottom.contains("above (j/k or wheel)"), "{bottom}");
         assert!(!bottom.contains("more"), "{bottom}");
+    }
+
+    #[test]
+    fn edits_the_zram_size() {
+        let dir = tempfile::TempDir::new().unwrap();
+        copy_dir(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/fixtures/fedora-zram"),
+            dir.path(),
+        );
+        let ctx = Ctx::new(dir.path()).unwrap();
+        let registry = Registry::builtin();
+        let mut app = App::new(&ctx, &registry, terminal_theme()).unwrap();
+        app.step(2);
+        app.focus = Focus::Settings;
+        let page = screen(&mut app, 110, 30);
+        assert!(page.contains("zram · supported"), "{page}");
+        assert!(page.contains("lzo-rle"), "{page}");
+
+        app.start_edit(&ctx);
+        let dialog = screen(&mut app, 110, 30);
+        assert!(dialog.contains("Change Size"), "{dialog}");
+        assert!(dialog.contains("a size such as 8G"), "{dialog}");
+
+        app.editor.as_mut().unwrap().input = "4096".into();
+        assert!(matches!(app.save(&ctx, &registry), Action::Continue));
+        let refused = screen(&mut app, 110, 30);
+        assert!(refused.contains("needs a unit"), "{refused}");
+
+        app.editor.as_mut().unwrap().input = "4g".into();
+        let Action::Apply(plan) = app.save(&ctx, &registry) else {
+            panic!("the size should be planned");
+        };
+        assert_eq!(plan.changes[0].value.to_string(), "4G");
     }
 
     fn copy_dir(from: &Path, to: &Path) {

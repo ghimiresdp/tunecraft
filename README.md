@@ -19,9 +19,13 @@ for this machine. It warns when another config file overrides it.
 > releases. Preview changes with `--dry-run`, and try it on a test machine or VM
 > before using it on a system you depend on.
 
-What works today: the memory module (swappiness, cache pressure, dirty-page
-limits, swap read-ahead) on distros with systemd. Other init systems are
-detected and shown read-only. The roadmap in
+What works today, on distros with systemd:
+
+- **Memory:** swappiness, cache pressure, dirty-page limits, swap read-ahead.
+- **zram:** size, compression and swap priority, through
+  [zram-generator](https://github.com/systemd/zram-generator).
+
+Other init systems are detected and shown read-only. The roadmap in
 [ARCHITECTURE.md](ARCHITECTURE.md#roadmap) lists what comes next.
 
 ## Installation
@@ -71,6 +75,7 @@ tune get memory.swappiness             # one setting, with help text
 tune set memory.swappiness=180 --dry-run
 sudo tune set memory.swappiness=180 memory.page_cluster=0
 sudo tune apply                        # re-apply managed settings, fix drift
+sudo tune set zram.size=8G zram.algorithm=zstd
 tune snapshots
 tune revert --dry-run                  # preview the undo as a diff
 sudo tune revert                       # undo the last change
@@ -88,6 +93,24 @@ Every command takes `--json`. Diffs and the TUI are coloured on a terminal;
 `--color always|never` overrides that, and `NO_COLOR` turns it off. `--root <dir>` runs
 against a copy of a system (for example a test fixture) instead of `/`; it needs
 no root and only prints the commands it would run.
+
+### zram
+
+zram is swap that is kept compressed in memory. Tunecraft sets up `/dev/zram0`
+through systemd's zram-generator, the `zram-generator` package
+(`systemd-zram-generator` on Debian and Ubuntu).
+
+```sh
+sudo tune set zram.size=8G             # or 512M; `off` removes the device
+sudo tune set zram.algorithm=zstd      # lz4 and lzo-rle are faster
+sudo tune set zram.priority=100        # higher than swap on a disk
+```
+
+The settings go to a file of their own,
+`/etc/systemd/zram-generator.conf.d/99-tunecraft.conf`; a config you wrote
+yourself is not changed. To apply them, Tunecraft restarts the device, which
+first moves everything in it back into memory. If that would not fit, the
+running device is left alone and the new settings apply at the next boot.
 
 ### Themes
 

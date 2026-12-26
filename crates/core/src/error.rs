@@ -33,6 +33,9 @@ pub enum Error {
     #[error("apply failed and was rolled back from snapshot {snapshot}: {reason}")]
     RolledBack { reason: String, snapshot: String },
 
+    #[error("zram: {0}")]
+    Zram(String),
+
     #[error("snapshot `{0}` not found")]
     SnapshotNotFound(String),
 
