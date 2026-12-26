@@ -5,6 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anstyle::{AnsiColor, Style};
 use anyhow::{Context, Result, bail};
+use clap::builder::PossibleValuesParser;
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 use tunecraft_core::{
@@ -17,6 +18,7 @@ use tunecraft_core::{
     snapshot,
     state::State,
 };
+use tunecraft_tui::Theme;
 
 #[derive(Parser)]
 #[command(
@@ -33,9 +35,14 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
 
-    /// Colour diffs: `auto` only on a terminal (and not with NO_COLOR set).
+    /// Use colours: `auto` only on a terminal (and not with NO_COLOR set).
     #[arg(long, global = true, value_name = "WHEN", default_value = "auto")]
     color: Color,
+
+    /// Colour theme of the terminal UI, instead of the one in
+    /// ~/.config/tunecraft/config.toml.
+    #[arg(long, value_name = "NAME", value_parser = PossibleValuesParser::new(Theme::names()))]
+    theme: Option<String>,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -117,7 +124,15 @@ fn run() -> Result<()> {
     let json = cli.json;
 
     match cli.command.unwrap_or(Command::Tui) {
-        Command::Tui => tunecraft_tui::run(&ctx, &registry),
+        Command::Tui => {
+            let no_color = match cli.color {
+                Color::Auto => std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()),
+                Color::Always => false,
+                Color::Never => true,
+            };
+            let theme = Theme::choose(cli.theme.as_deref(), no_color)?;
+            tunecraft_tui::run(&ctx, &registry, theme)
+        }
         Command::Status { module } => status(&ctx, &registry, module.as_deref(), json),
         Command::Get { key } => get(&ctx, &registry, &key, json),
         Command::Set {

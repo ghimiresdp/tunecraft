@@ -3,6 +3,7 @@
 //! through sudo when needed (see "TUI apply" in ARCHITECTURE.md).
 
 mod apply;
+mod theme;
 
 use std::io;
 use std::time::{Duration, Instant};
@@ -13,9 +14,9 @@ use ratatui::crossterm::event::{
     KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::crossterm::execute;
+use ratatui::crossterm::style::force_color_output;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
-use ratatui::style::{Modifier, Style, Stylize};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap,
 };
@@ -28,6 +29,8 @@ use tunecraft_core::{
     planner::{self, Change, Plan},
     state::State,
 };
+
+pub use theme::Theme;
 
 /// Size of the edit dialog, borders included.
 const DIALOG_WIDTH: u16 = 62;
@@ -87,6 +90,7 @@ enum Action {
 }
 
 struct App {
+    theme: Theme,
     about: About,
     modules: Vec<ModuleView>,
     focus: Focus,
@@ -129,10 +133,11 @@ fn load_modules(ctx: &Ctx, registry: &Registry) -> Result<Vec<ModuleView>> {
 }
 
 impl App {
-    fn new(ctx: &Ctx, registry: &Registry) -> Result<Self> {
+    fn new(ctx: &Ctx, registry: &Registry, theme: Theme) -> Result<Self> {
         let platform = ctx.platform();
         let backend = ctx.backend().map(|b| b.name()).unwrap_or("read-only");
         Ok(App {
+            theme,
             about: About::gather(ctx),
             modules: load_modules(ctx, registry)?,
             focus: Focus::Modules,
@@ -159,8 +164,13 @@ impl App {
     }
 }
 
-pub fn run(ctx: &Ctx, registry: &Registry) -> Result<()> {
-    let mut app = App::new(ctx, registry)?;
+pub fn run(ctx: &Ctx, registry: &Registry, theme: Theme) -> Result<()> {
+    let mut app = App::new(ctx, registry, theme)?;
+    if theme.has_colors() {
+        // crossterm drops colours itself when NO_COLOR is set, even if a
+        // theme was asked for. `Theme::choose` has already decided.
+        force_color_output(true);
+    }
     let mut terminal = ratatui::init();
     // ratatui's panic hook restores the screen but not mouse capture; without
     // this, a panic would leave the shell printing escape codes on every move.
@@ -312,7 +322,7 @@ impl App {
             ctx.backend().err().map(|e| format!("Cannot edit: {e}"))
         };
         if let Some(why) = refusal {
-            self.message = Some(Line::from(why).red());
+            self.message = Some(Line::from(why).style(self.theme.error()));
             return;
         }
         let shown = s.current.as_ref().or(s.persisted.as_ref());
@@ -331,7 +341,7 @@ impl App {
         match result {
             Ok(done) => {
                 self.editor = None;
-                self.message = Some(Line::from(done).green());
+                self.message = Some(Line::from(done).style(self.theme.success()));
             }
             Err(err) => {
                 if let Some(editor) = &mut self.editor {
@@ -483,6 +493,8 @@ impl App {
     }
 
     fn draw(&mut self, frame: &mut Frame) {
+        let theme = self.theme;
+        frame.render_widget(Block::new().style(theme.base()), frame.area());
         // The About page has no Details pane, so it gets the full height.
         let details_height = match self.page() {
             Page::About => 0,
@@ -503,12 +515,12 @@ impl App {
         let items: Vec<ListItem> = std::iter::once(ListItem::new(" About"))
             .chain(self.modules.iter().map(|m| match m.support {
                 Support::Supported => ListItem::new(format!(" {}", m.title)),
-                _ => ListItem::new(format!(" {} (n/a)", m.title)).dim(),
+                _ => ListItem::new(format!(" {} (n/a)", m.title)).style(theme.muted()),
             }))
             .collect();
         let list = List::new(items)
-            .block(pane(" Modules ", self.focus == Focus::Modules))
-            .highlight_style(selection(self.focus == Focus::Modules));
+            .block(theme.pane(" Modules ", self.focus == Focus::Modules))
+            .highlight_style(theme.selection(self.focus == Focus::Modules));
         frame.render_stateful_widget(list, left, &mut self.module_list);
 
         let Page::Module(index) = self.page() else {
@@ -519,30 +531,36 @@ impl App {
 
         // Settings of the selected module.
         let module = &self.modules[index];
-        let block = pane(
+        let block = theme.pane(
             &format!(" {} · {} ", module.title, module.support),
             self.focus == Focus::Settings,
         );
         match &module.settings {
             Ok(rows) => {
                 let header = Row::new(["Setting", "Current", "Saved", "Default", "Recommended"])
-                    .style(Style::new().add_modifier(Modifier::BOLD));
+                    .style(theme.heading());
                 let body = rows.iter().map(|(spec, s)| {
-                    let mark = if s.managed { "* " } else { "  " };
+                    // The same marks as `tune status`.
+                    let mark = match (s.managed, s.conflicts.is_empty()) {
+                        (_, false) => "! ".into(),
+                        (true, true) => Span::styled("* ", theme.mark()),
+                        (false, true) => "  ".into(),
+                    };
                     let row = Row::new(vec![
-                        format!("{mark}{}", spec.title),
-                        show(&s.current),
-                        show(&s.persisted),
-                        show(&s.default),
+                        Line::from(vec![mark, spec.title.into()]),
+                        show(&s.current).into(),
+                        show(&s.persisted).into(),
+                        show(&s.default).into(),
                         s.recommended
                             .as_ref()
                             .map(|r| r.value.to_string())
-                            .unwrap_or_default(),
+                            .unwrap_or_default()
+                            .into(),
                     ]);
                     if s.conflicts.is_empty() {
                         row
                     } else {
-                        row.yellow()
+                        row.style(theme.warning())
                     }
                 });
                 let table = Table::new(
@@ -557,14 +575,14 @@ impl App {
                 )
                 .header(header)
                 .block(block)
-                .row_highlight_style(selection(
-                    self.focus == Focus::Settings && self.editor.is_none(),
-                ));
+                .row_highlight_style(
+                    theme.selection(self.focus == Focus::Settings && self.editor.is_none()),
+                );
                 frame.render_stateful_widget(table, right, &mut self.settings_table);
             }
             Err(err) => frame.render_widget(
                 Paragraph::new(format!("Could not read settings: {err}"))
-                    .red()
+                    .style(theme.error())
                     .block(block),
                 right,
             ),
@@ -574,7 +592,7 @@ impl App {
         frame.render_widget(
             Paragraph::new(self.detail_lines())
                 .wrap(Wrap { trim: true })
-                .block(Block::bordered().title(" Details ")),
+                .block(theme.pane(" Details ", false)),
             details,
         );
         self.draw_footer(frame, footer);
@@ -589,6 +607,7 @@ impl App {
     }
 
     fn draw_editor(&mut self, frame: &mut Frame, over: Rect) {
+        let theme = self.theme;
         let Some((_, s)) = self.selected_setting() else {
             return;
         };
@@ -608,7 +627,7 @@ impl App {
             Constraint::Length(DIALOG_WIDTH),
             Constraint::Length(DIALOG_HEIGHT),
         );
-        let block = pane(&format!(" Change {} ", editor.spec.title), true);
+        let block = theme.pane(&format!(" Change {} ", editor.spec.title), true);
         let [values_area, _, input, hint, buttons] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
@@ -633,9 +652,12 @@ impl App {
 
         frame.render_widget(Clear, area);
         frame.render_widget(block, area);
-        frame.render_widget(Line::from(values.join(" · ")).dim(), values_area);
+        frame.render_widget(
+            Line::from(values.join(" · ")).style(theme.muted()),
+            values_area,
+        );
 
-        let input_block = pane(" New value ", editor.focus == Control::Input);
+        let input_block = theme.pane(" New value ", editor.focus == Control::Input);
         let text_area = input_block.inner(input);
         // Keep the end in view, with room for the cursor after it.
         let text = Line::from(editor.input.as_str());
@@ -650,8 +672,10 @@ impl App {
         }
 
         let hint_line = match &editor.error {
-            Some(err) => Line::from(err.clone()).red(),
-            None => Line::from(format!("Enter {}.", accepted(&editor.spec.kind))).dim(),
+            Some(err) => Line::from(err.clone()).style(theme.error()),
+            None => {
+                Line::from(format!("Enter {}.", accepted(&editor.spec.kind))).style(theme.muted())
+            }
         };
         frame.render_widget(Paragraph::new(hint_line).wrap(Wrap { trim: true }), hint);
         for (label, control, area) in [
@@ -659,16 +683,22 @@ impl App {
             ("[ Cancel ]", Control::Cancel, cancel),
         ] {
             frame.render_widget(
-                Line::from(label).style(selection(editor.focus == control)),
+                Line::from(label).style(theme.selection(editor.focus == control)),
                 area,
             );
         }
     }
 
     fn draw_about(&mut self, frame: &mut Frame, area: Rect) {
+        let theme = self.theme;
         let inner = Block::bordered().inner(area);
 
-        let columns: Vec<Vec<Line>> = self.about.sections().iter().map(section_lines).collect();
+        let columns: Vec<Vec<Line>> = self
+            .about
+            .sections()
+            .iter()
+            .map(|s| section_lines(s, &theme))
+            .collect();
         let widths: Vec<u16> = columns
             .iter()
             .map(|lines| lines.iter().map(Line::width).max().unwrap_or(0) as u16)
@@ -711,7 +741,7 @@ impl App {
 
         let above = self.about_scroll;
         let below = tallest.saturating_sub(above + inner.height);
-        let mut block = pane(" About ", self.focus == Focus::Settings);
+        let mut block = theme.pane(" About ", self.focus == Focus::Settings);
         if above > 0 || below > 0 {
             let mut parts = Vec::new();
             if above > 0 {
@@ -728,7 +758,7 @@ impl App {
             block = block.title_bottom(
                 Line::from(format!(" {} ({how}) ", parts.join(" · ")))
                     .right_aligned()
-                    .yellow(),
+                    .style(theme.warning()),
             );
         }
         frame.render_widget(block, area);
@@ -740,7 +770,7 @@ impl App {
 
     fn draw_footer(&self, frame: &mut Frame, footer: Rect) {
         let line = if self.editor.is_some() {
-            Line::from(" Enter save · Tab next field · Esc cancel").dim()
+            Line::from(" Enter save · Tab next field · Esc cancel").style(self.theme.muted())
         } else if let Some(message) = &self.message {
             let mut line = message.clone();
             line.spans.insert(0, " ".into());
@@ -750,7 +780,7 @@ impl App {
                 " ↑↓/click select · Tab switch · Enter/double-click edit · q quit │ {}",
                 self.system
             ))
-            .dim()
+            .style(self.theme.muted())
         };
         frame.render_widget(line, footer);
     }
@@ -760,7 +790,7 @@ impl App {
             return Vec::new();
         };
         let mut lines = vec![
-            Line::from(format!("{}  ({})", spec.title, spec.key)).bold(),
+            Line::from(format!("{}  ({})", spec.title, spec.key)).style(self.theme.heading()),
             Line::from(spec.help),
             Line::from(match &s.persisted_source {
                 Some(src) => format!("Saved in {}", src.display()),
@@ -768,10 +798,13 @@ impl App {
             }),
         ];
         if let Some(r) = &s.recommended {
-            lines.push(Line::from(format!("Recommended {}: {}", r.value, r.reason)).green());
+            lines.push(
+                Line::from(format!("Recommended {}: {}", r.value, r.reason))
+                    .style(self.theme.success()),
+            );
         }
         for conflict in &s.conflicts {
-            lines.push(Line::from(format!("Conflict: {conflict}")).yellow());
+            lines.push(Line::from(format!("Conflict: {conflict}")).style(self.theme.warning()));
         }
         lines
     }
@@ -813,42 +846,21 @@ fn accepted(kind: &Kind) -> String {
 }
 
 /// A bold title, then `label  value` lines with aligned values.
-fn section_lines(section: &Section) -> Vec<Line<'static>> {
+fn section_lines(section: &Section, theme: &Theme) -> Vec<Line<'static>> {
     let width = section
         .fields
         .iter()
         .map(|(label, _)| label.len())
         .max()
         .unwrap_or(0);
-    std::iter::once(Line::from(section.title).bold())
+    std::iter::once(Line::from(section.title).style(theme.heading()))
         .chain(section.fields.iter().map(|(label, value)| {
             Line::from(vec![
-                format!("  {label:<width$}  ").dim(),
+                Span::styled(format!("  {label:<width$}  "), theme.muted()),
                 value.clone().into(),
             ])
         }))
         .collect()
-}
-
-/// The selected row: a cyan bar in the focused pane, a grey one elsewhere,
-/// so the open module stays visible while the keys go to the other pane.
-/// Not dim text: dim already means a module is not available here.
-fn selection(focused: bool) -> Style {
-    let bar = if focused {
-        Style::new().black().on_cyan()
-    } else {
-        Style::new().white().on_dark_gray()
-    };
-    bar.add_modifier(Modifier::BOLD)
-}
-
-fn pane(title: &str, focused: bool) -> Block<'static> {
-    let block = Block::bordered().title(title.to_owned());
-    if focused {
-        block.border_style(Style::new().cyan())
-    } else {
-        block
-    }
 }
 
 fn show(value: &Option<Value>) -> String {
@@ -896,9 +908,18 @@ mod tests {
             .collect()
     }
 
+    fn terminal_theme() -> Theme {
+        Theme::choose(Some("terminal"), false).unwrap()
+    }
+
     fn app() -> App {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/fixtures/ubuntu-zram");
-        App::new(&Ctx::new(root).unwrap(), &Registry::builtin()).unwrap()
+        App::new(
+            &Ctx::new(root).unwrap(),
+            &Registry::builtin(),
+            terminal_theme(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -970,7 +991,7 @@ mod tests {
         copy_dir(&fixture, dir.path());
         let ctx = Ctx::new(dir.path()).unwrap();
         let registry = Registry::builtin();
-        let mut app = App::new(&ctx, &registry).unwrap();
+        let mut app = App::new(&ctx, &registry, terminal_theme()).unwrap();
         app.step(1);
         app.on_key(KeyCode::Enter.into(), &ctx, &registry);
         assert!(app.focus == Focus::Settings && app.editor.is_none());
@@ -1118,5 +1139,22 @@ mod tests {
         click_row(&mut app, 1);
         let editor = app.editor.as_ref().unwrap();
         assert_eq!(editor.spec.key, "memory.vfs_cache_pressure");
+    }
+
+    #[test]
+    fn every_theme_shows_the_selection() {
+        for name in Theme::names() {
+            let mut app = app();
+            app.theme = Theme::choose(Some(name), false).unwrap();
+            let mut terminal = Terminal::new(TestBackend::new(110, 30)).unwrap();
+            terminal.draw(|frame| app.draw(frame)).unwrap();
+            let buffer = terminal.backend().buffer();
+            // About is selected on row 1 and Memory is not on row 2.
+            assert_ne!(buffer[(2, 1)].style(), buffer[(2, 2)].style(), "{name}");
+            // The theme's background covers every pane, to the last corner.
+            let corner = buffer[(109, 29)].bg;
+            assert_eq!(buffer[(2, 2)].bg, corner, "{name}");
+            assert_eq!(buffer[(60, 20)].bg, corner, "{name}");
+        }
     }
 }

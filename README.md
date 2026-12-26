@@ -38,10 +38,43 @@ new value, and save with Enter or the Save button; Esc or Cancel closes it.
 Saving works like `tune set`: it applies now, is kept across reboots, and takes
 a snapshot first. If you are not root, `sudo` asks for your password.
 
-Every command takes `--json`. Diffs are coloured on a terminal; `--color
-always|never` overrides that, and `NO_COLOR` turns it off. `--root <dir>` runs
+Every command takes `--json`. Diffs and the TUI are coloured on a terminal;
+`--color always|never` overrides that, and `NO_COLOR` turns it off. `--root <dir>` runs
 against a copy of a system (for example a test fixture) instead of `/`; it needs
 no root and only prints the commands it would run.
+
+### Themes
+
+The TUI has its own copper theme by default. To change it, use
+`tune --theme <name>`:
+
+| Theme              | Look                                           |
+| ------------------ | ---------------------------------------------- |
+| `tunecraft`        | Dark slate with copper and blue (the default)  |
+| `basalt`           | Dark slate with steel blue                     |
+| `quartz`           | Deep plum with rose                            |
+| `catppuccin-mocha` | [Catppuccin](https://catppuccin.com) Mocha     |
+| `gruvbox-dark`     | [Gruvbox](https://github.com/morhetz/gruvbox)  |
+| `nord`             | [Nord](https://www.nordtheme.com)              |
+| `high-contrast`    | Bright text and yellow on black                |
+| `terminal`         | Your terminal's own colours                    |
+| `mono`             | No colours; also used when `NO_COLOR` is set   |
+
+To keep a theme, or change some of its colours, create
+`~/.config/tunecraft/config.toml`:
+
+```toml
+theme = "basalt"
+
+[colors]             # optional; colour names or #rrggbb
+accent = "#e6aa4b"
+background = "reset" # keep the terminal's background
+```
+
+The colours are `background`, `text`, `muted`, `border`, `accent`, `on_accent`,
+`secondary`, `inactive`, `on_inactive`, `success`, `warning` and `error`.
+`--theme` ignores this file. Terminals that do not set `COLORTERM=truecolor` get the nearest of
+256 colours.
 
 ## Development
 

@@ -1739,8 +1739,10 @@ dependencies = [
  "anyhow",
  "ratatui",
  "rustix",
+ "serde",
  "signal-hook",
  "tempfile",
+ "toml",
  "tunecraft-core",
 ]
 
