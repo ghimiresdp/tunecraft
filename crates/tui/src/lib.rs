@@ -855,9 +855,12 @@ impl App {
         let mut lines = vec![
             Line::from(format!("{}  ({})", spec.title, spec.key)).style(self.theme.heading()),
             Line::from(spec.help),
-            Line::from(match &s.persisted_source {
-                Some(src) => format!("Saved in {}", src.display()),
-                None => "No config file sets it; the kernel default applies at boot.".into(),
+            Line::from(match (&s.persisted, &s.persisted_source) {
+                (_, Some(src)) => format!("Saved in {}", src.display()),
+                (Some(value), None) => format!("It is {value} at boot."),
+                (None, None) => {
+                    "No config file sets it; the kernel default applies at boot.".into()
+                }
             }),
         ];
         if let Some(r) = &s.recommended {

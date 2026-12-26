@@ -19,7 +19,7 @@ pub enum Value {
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Value::Bool(b) => write!(f, "{b}"),
+            Value::Bool(b) => f.write_str(if *b { "on" } else { "off" }),
             Value::Int(i) => write!(f, "{i}"),
             Value::Str(s) => f.write_str(s),
         }
