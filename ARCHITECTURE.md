@@ -62,12 +62,13 @@ The steps are in the docs of `crates/core/src/platform/mod.rs`.
 On a system without a backend, Tunecraft still reads every setting but refuses
 to change any of them (`Error::NoBackend`).
 
-## TUI apply (next milestone)
+## TUI apply
 
-The TUI runs as the normal user. To apply, it will suspend itself, run
-`sudo tune set k=v ... --yes`, and resume. The root process plans again
-from the requested changes, never from a plan file the user could edit, so
-there is one apply path, and it validates everything.
+The TUI normally runs as a regular user. To save an edit, it suspends itself,
+runs `sudo tune set k=v --yes`, and resumes. The root process plans again from
+the requested changes, never from a plan file the user could edit, and
+validates everything. As root, or with `--root <dir>`, no sudo is needed and the
+TUI calls `executor::apply` itself.
 
 ## Roadmap
 
@@ -75,7 +76,7 @@ there is one apply path, and it validates everything.
        CLI, read-only TUI.
 2. [ ] zram, journald, fstrim modules (first use of `Service` intents; snapshots
        must record service state).
-3. [ ] TUI editing and the sudo handoff.
+3. [x] TUI editing and the sudo handoff.
 4. [ ] THP, I/O scheduler, CPU (read-only when TLP, power-profiles-daemon, tuned
        or auto-cpufreq is present), OOM.
 5. [ ] Profiles (`export` / `apply -f`) and hardware-based recommendations.
