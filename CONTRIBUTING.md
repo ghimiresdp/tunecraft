@@ -1,0 +1,158 @@
+# Contributing to Tunecraft
+
+Thanks for helping. This guide covers the tools you need, the checks a change
+must pass, how to try a change on a real system without risking your own, and
+how to send it.
+
+## Prerequisites
+
+- **Rust 1.88 or newer**, installed with [rustup](https://rustup.rs).
+- **Linux**, for testing in a VM. The VM script builds `tune` on your machine
+  and copies the binary in, so the host must be Linux on the same CPU
+  architecture as the VM (x86_64 or arm64).
+- **Hardware virtualisation (KVM)** for the VM. Check that `/dev/kvm` exists;
+  if not, turn on VT-x or AMD-V in the firmware settings.
+- **[Multipass](https://canonical.com/multipass)** to run Ubuntu VMs. On Linux
+  it runs them with QEMU and KVM, which the snap brings along:
+
+  ```sh
+  sudo snap install multipass
+  multipass version
+  ```
+
+The unit tests and fake-root runs need only Rust. The VM is for checking what
+a fake root cannot: real `/proc/sys` writes, `systemd-sysctl` at boot, and
+reboots.
+
+## Checks
+
+Every change must pass these, as the pull request template asks:
+
+```sh
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all --check
+```
+
+## Running against a fake root
+
+`--root <dir>` runs `tune` against a copy of a system instead of `/`. It needs
+no root and runs no programs, only prints them. Changes go to the copy.
+
+[`scripts/fake-root.sh`](scripts/fake-root.sh) makes one in `./tmp/fake`,
+which git ignores:
+
+```sh
+scripts/fake-root.sh                  # copy the ubuntu-zram test fixture
+scripts/fake-root.sh -f alpine-openrc # another fixture (--list shows them)
+scripts/fake-root.sh --host           # copy what Tunecraft reads here
+scripts/fake-root.sh --host tmp/mine  # into another folder
+
+cargo run -- --root tmp/fake status
+cargo run -- --root tmp/fake set memory.swappiness=180 --dry-run
+```
+
+`--host` only reads, needs no root and changes nothing on the machine. It
+copies the files Tunecraft reads and nothing else: `/etc/os-release`, the
+`vm.*` values and a few other `/proc` files, every `sysctl.d` folder, and
+Tunecraft's own state and snapshots if there are any. Paths that Tunecraft
+only checks for, like `/run/systemd/system`, become empty placeholders.
+`tune status` on the copy matches `tune status` on the machine.
+
+Running the script again resets the folder. It only ever deletes a folder it
+made, which it marks with a `.tunecraft-fake-root` file. The fixtures are
+small on purpose: the tests use them, so a fixture fake root shows `-` for
+values it leaves out.
+
+## Testing in a VM
+
+Use a real VM, not a container. `vm.*` sysctls are not namespaced, so in LXD,
+Incus, Docker or systemd-nspawn `/proc/sys/vm` is either read-only or the
+host's own kernel.
+
+### Installing your build
+
+[`scripts/vm-install.sh`](scripts/vm-install.sh) builds `tune` from your
+checkout and installs it as `/usr/local/bin/tune` in a Multipass VM. The binary
+it replaces is kept as `/usr/local/bin/tune.old`.
+
+```sh
+scripts/vm-install.sh --create   # first time: make the VM, then install
+scripts/vm-install.sh            # after each change: rebuild and install
+scripts/vm-install.sh --fresh    # reset the VM to untouched, then install
+multipass shell tune-test        # open a shell in the VM
+```
+
+| Option | What it does |
+| --- | --- |
+| `-n`, `--name NAME` | VM to use. Default: `$TUNE_VM`, or `tune-test` |
+| `--create` | Make the VM if it does not exist: Ubuntu `$TUNE_VM_IMAGE` (default `26.04`) with zram, 2 CPUs, 4 GiB of memory, 10 GiB of disk |
+| `--fresh` | Restore the VM's `clean` snapshot first, throwing away all changes made in it |
+| `--debug` | Install a debug build instead of a release build |
+
+`--create` installs `systemd-zram-generator`, because Tunecraft's
+recommendations depend on zram, and then takes a Multipass snapshot named
+`clean`. That snapshot is what `--fresh` restores. If you made the VM yourself,
+take one the same way:
+
+```sh
+multipass stop tune-test
+multipass snapshot tune-test --name clean
+multipass start tune-test
+```
+
+The script stops if the VM's CPU architecture differs from the host's, or if
+its glibc is older than the host's, which the binary would not run on. In that
+case use a newer image, for example `TUNE_VM_IMAGE=26.10`.
+
+### What to check
+
+Run these in the VM with `multipass shell tune-test`. Diffs are coloured
+there. `multipass exec` sets `TERM=dumb`, which turns colour off.
+
+1. **Dry run changes nothing.** `tune set memory.swappiness=180 --dry-run`
+   prints a plan; afterwards `sysctl vm.swappiness` is unchanged and
+   `/etc/sysctl.d/99-tunecraft.conf` does not exist.
+2. **Apply.** After `sudo tune set memory.swappiness=180 memory.page_cluster=0`,
+   `sysctl vm.swappiness vm.page-cluster` shows the new values and
+   `tune status` marks them `*`.
+3. **Reboot.** After `sudo reboot`, the values are still set and `tune status`
+   shows them under SAVED.
+4. **Drift.** After `sudo sysctl vm.swappiness=10`, `tune apply --dry-run`
+   plans the fix and `sudo tune apply` makes it.
+5. **Conflict.** After
+   `echo 'vm.swappiness = 30' | sudo tee /etc/sysctl.d/99-zzz.conf`,
+   `tune status` marks the setting `!` and `tune get memory.swappiness` names
+   the file. Remove the file afterwards.
+6. **Revert.** `tune revert --dry-run` shows the undo as a diff;
+   `sudo tune revert` does exactly that. After a reboot the old values are
+   still in place.
+
+Each `set`, `apply` and `revert` saves a snapshot of the old state in
+`/var/lib/tunecraft/snapshots/`; `tune snapshots` lists them. When you are
+done, `scripts/vm-install.sh --fresh` resets the whole VM.
+
+### Other distributions
+
+The script uses Ubuntu images only. For a distribution without systemd, like
+the `alpine-openrc` fixture, make a VM with QEMU or virt-manager and copy in a
+static build:
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+cargo build --release --target x86_64-unknown-linux-musl
+```
+
+## Sending a change
+
+- Keep commits small and focused: each one does one thing and leaves the
+  tests passing. A message like `feat(core): ...` or `fix(tui): ...` is
+  welcome but not required.
+- Update the README, this guide or `--help` text when behaviour changes.
+- Open the pull request against `main` and fill in the template, including how
+  you tested. Paste output such as the plan from `tune set ... --dry-run`.
+- Read [ARCHITECTURE.md](ARCHITECTURE.md) before changing modules, backends
+  or the executor. Modules only read through `Ctx` and return intents; they
+  never write files or run programs themselves.
+- Report security problems privately, as [SECURITY.md](SECURITY.md) describes,
+  not in a public issue.
