@@ -55,6 +55,8 @@ pub struct Swap {
     /// `partition` or `file`, as the kernel reports it.
     pub kind: String,
     pub size_kib: u64,
+    pub used_kib: u64,
+    pub priority: Option<i64>,
 }
 
 impl Swap {
@@ -120,6 +122,15 @@ const ZRAM_PROVIDERS: &[(ZramProvider, &[&str])] = &[
     (ZramProvider::Zramen, &["/usr/bin/zramen"]),
 ];
 
+/// The installed tools that set up zram swap.
+pub fn zram_providers(ctx: &Ctx) -> Vec<ZramProvider> {
+    ZRAM_PROVIDERS
+        .iter()
+        .filter(|(_, paths)| paths.iter().any(|p| ctx.exists(p)))
+        .map(|(provider, _)| *provider)
+        .collect()
+}
+
 /// A titled group of `(label, value)` lines, ready to print.
 pub struct Section {
     pub title: &'static str,
@@ -144,13 +155,9 @@ impl About {
             arch,
             init: platform.init,
             device_manager: platform.device_manager,
-            memory_kib: read("/proc/meminfo").and_then(|text| mem_total_kib(&text)),
+            memory_kib: read("/proc/meminfo").and_then(|text| meminfo_kib(&text, "MemTotal")),
             swaps: read("/proc/swaps").map_or_else(Vec::new, |text| parse_swaps(&text)),
-            zram_providers: ZRAM_PROVIDERS
-                .iter()
-                .filter(|(_, paths)| paths.iter().any(|p| ctx.exists(p)))
-                .map(|(provider, _)| *provider)
-                .collect(),
+            zram_providers: zram_providers(ctx),
         };
 
         let tunecraft = TunecraftInfo {
@@ -236,17 +243,18 @@ impl About {
     }
 }
 
-fn mem_total_kib(meminfo: &str) -> Option<u64> {
+/// A field of `/proc/meminfo`, such as `MemTotal`.
+pub(crate) fn meminfo_kib(meminfo: &str, field: &str) -> Option<u64> {
     meminfo
         .lines()
-        .find_map(|l| l.strip_prefix("MemTotal:"))?
+        .find_map(|l| l.strip_prefix(field)?.strip_prefix(':'))?
         .split_whitespace()
         .next()?
         .parse()
         .ok()
 }
 
-fn parse_swaps(text: &str) -> Vec<Swap> {
+pub(crate) fn parse_swaps(text: &str) -> Vec<Swap> {
     text.lines()
         .skip(1) // Header.
         .filter_map(|line| {
@@ -255,6 +263,8 @@ fn parse_swaps(text: &str) -> Vec<Swap> {
                 device: cols.next()?.to_owned(),
                 kind: cols.next()?.to_owned(),
                 size_kib: cols.next()?.parse().ok()?,
+                used_kib: cols.next()?.parse().ok()?,
+                priority: cols.next().and_then(|c| c.parse().ok()),
             })
         })
         .collect()
@@ -290,13 +300,15 @@ mod tests {
         assert!(swaps[0].is_zram());
         assert_eq!(swaps[1].kind, "file");
         assert_eq!(swaps[1].size_kib, 2_097_148);
+        assert_eq!(swaps[1].priority, Some(-2));
     }
 
     #[test]
-    fn reads_mem_total() {
+    fn reads_meminfo_fields() {
         let text = "MemTotal:       32122204 kB\nMemFree:         7379748 kB\n";
-        assert_eq!(mem_total_kib(text), Some(32_122_204));
-        assert_eq!(mem_total_kib("MemFree: 1 kB\n"), None);
+        assert_eq!(meminfo_kib(text, "MemTotal"), Some(32_122_204));
+        assert_eq!(meminfo_kib(text, "MemFree"), Some(7_379_748));
+        assert_eq!(meminfo_kib(text, "Mem"), None);
     }
 
     #[test]
