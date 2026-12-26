@@ -1,10 +1,11 @@
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 
 use super::{Backend, managed_file};
 use crate::ctx::Ctx;
 use crate::error::Result;
 use crate::executor::Runner;
-use crate::model::{Intent, Op, Program, Service};
+use crate::model::{Availability, Intent, Op, Program, Service, ServiceStatus};
 use crate::sysctl;
 use crate::zram;
 
@@ -16,6 +17,15 @@ const SYSCTL_DIRS: &[&str] = &[
     "/usr/local/lib/sysctl.d",
     "/usr/lib/sysctl.d",
     "/lib/sysctl.d",
+];
+
+/// Where units are looked for; an earlier folder wins (see systemd.unit(5)).
+const UNIT_DIRS: &[&str] = &[
+    "/etc/systemd/system",
+    "/run/systemd/system",
+    "/usr/local/lib/systemd/system",
+    "/usr/lib/systemd/system",
+    "/lib/systemd/system",
 ];
 
 /// `99-` plus a name after `sysctl` so it sorts after Ubuntu's `99-sysctl.conf`.
@@ -45,7 +55,7 @@ impl Backend for SystemdBackend {
         let mut tmpfiles_lines = Vec::new();
         let mut zram_lines = Vec::new();
         let mut runtime = Vec::new();
-        let mut commands = Vec::new();
+        let mut services = Vec::new();
 
         for intent in intents {
             match intent {
@@ -64,16 +74,11 @@ impl Backend for SystemdBackend {
                         value: value.clone(),
                     });
                 }
-                Intent::Service { service, enabled } => {
-                    let unit = unit_name(*service);
-                    if is_enabled(ctx, unit)? != *enabled {
-                        let verb = if *enabled { "enable" } else { "disable" };
-                        commands.push(Op::Run {
-                            program: Program::Systemctl,
-                            args: vec![verb.into(), "--now".into(), unit.into()],
-                        });
-                    }
-                }
+                Intent::Service { service, enabled } => services.push(Op::SetService {
+                    service: *service,
+                    enabled: *enabled,
+                    running: *enabled,
+                }),
                 Intent::Zram {
                     size_mib,
                     algorithm,
@@ -109,15 +114,56 @@ impl Backend for SystemdBackend {
             runtime.push(Op::SetZram { device });
         }
         ops.extend(runtime);
-        ops.extend(commands);
+        ops.extend(services);
         Ok(ops)
     }
 
+    fn service(&self, ctx: &Ctx, service: Service) -> Result<ServiceStatus> {
+        let name = unit_name(service);
+        let mut availability = Availability::Missing;
+        for dir in UNIT_DIRS {
+            if let Some(unit) = ctx.read(format!("{dir}/{name}"))? {
+                // `systemctl mask` links the unit to /dev/null. An empty file
+                // masks it too.
+                availability = if unit.is_empty() {
+                    Availability::Masked
+                } else {
+                    Availability::Available
+                };
+                break;
+            }
+        }
+        Ok(ServiceStatus {
+            name,
+            availability,
+            // Masking or removing a unit leaves the link that enabled it.
+            enabled_by: match availability {
+                Availability::Available => enabled_by(ctx, name)?,
+                _ => None,
+            },
+            running: is_active(ctx, name),
+        })
+    }
+
+    fn set_service(
+        &self,
+        runner: &dyn Runner,
+        service: Service,
+        enabled: bool,
+        running: bool,
+    ) -> Result<()> {
+        let unit = unit_name(service);
+        let at_boot = if enabled { "enable" } else { "disable" };
+        // Without --quiet, these list the links they change.
+        if enabled == running {
+            return systemctl(runner, &["--quiet", at_boot, "--now", unit]);
+        }
+        systemctl(runner, &["--quiet", at_boot, unit])?;
+        systemctl(runner, &[if running { "start" } else { "stop" }, unit])
+    }
+
     fn restart_zram(&self, ctx: &Ctx, runner: &dyn Runner, on: bool) -> Result<()> {
-        let systemctl = |args: &[&str]| {
-            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
-            runner.run(Program::Systemctl, &args)
-        };
+        let systemctl = |args: &[&str]| systemctl(runner, args);
         // The swap needs this unit, so systemd stops the swap first.
         systemctl(&["stop", ZRAM_SETUP])?;
         if !runner.simulated() {
@@ -143,12 +189,46 @@ fn unit_name(service: Service) -> &'static str {
     }
 }
 
-/// A unit counts as enabled if any `*.wants` folder in /etc links to it.
-fn is_enabled(ctx: &Ctx, unit: &str) -> Result<bool> {
-    for dir in ctx.read_dir_names("/etc/systemd/system")? {
-        if dir.ends_with(".wants") && ctx.exists(format!("/etc/systemd/system/{dir}/{unit}")) {
-            return Ok(true);
+fn systemctl(runner: &dyn Runner, args: &[&str]) -> Result<()> {
+    let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+    runner.run(Program::Systemctl, &args)
+}
+
+/// The link that starts a unit at boot, in a folder such as
+/// `timers.target.wants`. Links in /run are gone after a reboot.
+fn enabled_by(ctx: &Ctx, unit: &str) -> Result<Option<PathBuf>> {
+    for dir in UNIT_DIRS.iter().filter(|dir| !dir.starts_with("/run/")) {
+        for name in ctx.read_dir_names(dir)? {
+            let pulls_in = [".wants", ".requires", ".upholds"]
+                .iter()
+                .any(|suffix| name.ends_with(suffix));
+            let links = format!("{dir}/{name}");
+            // Listed, not opened: the target of a link is not important, and
+            // in a fake root it can be missing.
+            if pulls_in && ctx.read_dir_names(&links)?.iter().any(|link| link == unit) {
+                return Ok(Some(PathBuf::from(links).join(unit)));
+            }
         }
     }
-    Ok(false)
+    Ok(None)
+}
+
+/// Whether a unit runs now. No file tells this for a timer, so ask systemd,
+/// which any user may. `None` in a fake root, or if systemd does not answer.
+fn is_active(ctx: &Ctx, unit: &str) -> Option<bool> {
+    if !ctx.is_host() {
+        return None;
+    }
+    let status = Command::new(Program::Systemctl.binary())
+        .args(["is-active", "--quiet", unit])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()?;
+    match status.code()? {
+        0 => Some(true),
+        3 | 4 => Some(false), // Not active, or no such unit.
+        _ => None,
+    }
 }

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::ctx::Ctx;
 use crate::error::{Error, Result};
 use crate::executor::{self, Runner, write_atomic};
-use crate::model::Op;
+use crate::model::{Op, Service};
 use crate::planner;
 use crate::zram::{self, ZramDevice};
 
@@ -26,6 +26,8 @@ pub struct Manifest {
     /// Set if the plan restarts zram.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zram: Option<ZramBackup>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<ServiceBackup>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,8 +49,17 @@ pub struct ZramBackup {
     pub previous: Option<ZramDevice>,
 }
 
-/// Save the current content of every file and kernel value the ops touch,
-/// and what the zram device looks like if they restart it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceBackup {
+    pub service: Service,
+    pub enabled: bool,
+    /// Whether it was running; `None` if that was not known.
+    pub running: Option<bool>,
+}
+
+/// Save the current content of every file and kernel value the ops touch, the
+/// state of every service, and what the zram device looks like if they restart
+/// it.
 pub fn create(ctx: &Ctx, ops: &[Op], label: &str) -> Result<Manifest> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -68,6 +79,7 @@ pub fn create(ctx: &Ctx, ops: &[Op], label: &str) -> Result<Manifest> {
     let mut files = Vec::new();
     let mut params = Vec::new();
     let mut zram = None;
+    let mut services = Vec::new();
     let mut seen = BTreeSet::new();
     for op in ops {
         match op {
@@ -99,9 +111,14 @@ pub fn create(ctx: &Ctx, ops: &[Op], label: &str) -> Result<Manifest> {
                     });
                 }
             }
-            // TODO: record whether services were enabled, so revert can undo
-            // `systemctl enable/disable` once modules start using services.
-            Op::Run { .. } => {}
+            Op::SetService { service, .. } => {
+                let status = ctx.backend()?.service(ctx, *service)?;
+                services.push(ServiceBackup {
+                    service: *service,
+                    enabled: status.enabled(),
+                    running: status.running,
+                });
+            }
             Op::SetZram { .. } => {
                 zram = Some(ZramBackup {
                     previous: zram::live(ctx)?,
@@ -117,6 +134,7 @@ pub fn create(ctx: &Ctx, ops: &[Op], label: &str) -> Result<Manifest> {
         files,
         params,
         zram,
+        services,
     };
     let json = serde_json::to_string_pretty(&manifest).map_err(|e| Error::State(e.to_string()))?;
     let path = dir.join("manifest.json");
@@ -124,7 +142,7 @@ pub fn create(ctx: &Ctx, ops: &[Op], label: &str) -> Result<Manifest> {
     Ok(manifest)
 }
 
-/// The ops that put files, kernel values and zram back as they were when the
+/// The ops that put files, kernel values, zram and services back as they were when the
 /// snapshot was taken, leaving out any that would change nothing. Show them
 /// with [`planner::describe`](crate::planner::describe) to preview a revert.
 pub fn restore_ops(ctx: &Ctx, manifest: &Manifest) -> Result<Vec<Op>> {
@@ -160,6 +178,11 @@ pub fn restore_ops(ctx: &Ctx, manifest: &Manifest) -> Result<Vec<Op>> {
     ops.extend(manifest.zram.iter().map(|zram| Op::SetZram {
         device: zram.previous.clone(),
     }));
+    ops.extend(manifest.services.iter().map(|backup| Op::SetService {
+        service: backup.service,
+        enabled: backup.enabled,
+        running: backup.running.unwrap_or(backup.enabled),
+    }));
 
     let mut needed = Vec::with_capacity(ops.len());
     for op in ops {
@@ -190,6 +213,11 @@ pub fn revert(ctx: &Ctx, id: &str, runner: &dyn Runner) -> Result<Option<Manifes
     // A manifest is only data on disk: hold it to the same allowlist as a plan.
     for op in &ops {
         executor::validate(op)?;
+    }
+    for op in &ops {
+        if let Some(why) = planner::service_blocker(ctx, op)? {
+            return Err(Error::Service(why));
+        }
     }
     if ops.iter().any(|op| matches!(op, Op::SetZram { .. }))
         && let Some(why) = zram::restart_blocker(ctx)?

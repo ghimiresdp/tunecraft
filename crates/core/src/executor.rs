@@ -15,7 +15,7 @@ use std::process::Command;
 use crate::ctx::Ctx;
 use crate::error::{Error, Result};
 use crate::model::{Op, Program};
-use crate::planner::Plan;
+use crate::planner::{self, Plan};
 use crate::snapshot::{self, Manifest};
 use crate::zram;
 
@@ -94,8 +94,8 @@ pub fn validate(op: &Op) -> Result<()> {
     let (path, allowed) = match op {
         Op::WriteFile { path, .. } | Op::RemoveFile { path } => (path, WRITABLE_PREFIXES),
         Op::WriteKernelParam { path, .. } => (path, KERNEL_PREFIXES),
-        // `Program` is already a closed list, and zram is always `zram0`.
-        Op::Run { .. } | Op::SetZram { .. } => return Ok(()),
+        // `Service` is already a closed list, and zram is always `zram0`.
+        Op::SetService { .. } | Op::SetZram { .. } => return Ok(()),
     };
     let ok = path.is_absolute()
         && !path.components().any(|c| c == Component::ParentDir)
@@ -132,8 +132,21 @@ pub fn apply(ctx: &Ctx, plan: &Plan, runner: &dyn Runner) -> Result<Option<Manif
 
 /// Check an op that can fail without an error.
 fn verify(ctx: &Ctx, op: &Op, runner: &dyn Runner) -> Result<()> {
+    if runner.simulated() {
+        return Ok(());
+    }
     match op {
-        Op::SetZram { device } if !runner.simulated() => zram::verify(ctx, device),
+        Op::SetZram { device } => zram::verify(ctx, device),
+        // systemd skips a unit whose conditions are not met, and does not call
+        // that a failure.
+        Op::SetService { service, .. } if !planner::is_noop(ctx, op)? => {
+            let status = ctx.backend()?.service(ctx, *service)?;
+            Err(Error::Service(format!(
+                "{0} is {1}; `systemctl status {0}` may say why",
+                status.name,
+                planner::describe_service(status.enabled(), status.running)
+            )))
+        }
         _ => Ok(()),
     }
 }
@@ -150,7 +163,13 @@ pub(crate) fn run_op(ctx: &Ctx, op: &Op, runner: &dyn Runner) -> Result<()> {
         Op::WriteKernelParam { path, value } => {
             fs::write(ctx.path(path), value).map_err(|e| Error::io(path, e))
         }
-        Op::Run { program, args } => runner.run(*program, args),
+        Op::SetService {
+            service,
+            enabled,
+            running,
+        } => ctx
+            .backend()?
+            .set_service(runner, *service, *enabled, *running),
         Op::SetZram { device } => ctx.backend()?.restart_zram(ctx, runner, device.is_some()),
     }
 }

@@ -28,7 +28,7 @@ pub use systemd::SystemdBackend;
 use crate::ctx::{Ctx, rooted};
 use crate::error::Result;
 use crate::executor::Runner;
-use crate::model::{Intent, Op};
+use crate::model::{Intent, Op, Service, ServiceStatus};
 
 /// First line of every file Tunecraft owns.
 pub const MANAGED_HEADER: &str = "# Managed by Tunecraft. Edit with `tune set`, not by hand.";
@@ -175,6 +175,18 @@ pub trait Backend: Send + Sync {
     /// are dropped later by the planner, so a backend can always emit the
     /// complete set (for example, rewrite its whole sysctl file).
     fn lower(&self, ctx: &Ctx, intents: &[Intent]) -> Result<Vec<Op>>;
+
+    /// Whether a service is installed, starts at boot and runs now.
+    fn service(&self, ctx: &Ctx, service: Service) -> Result<ServiceStatus>;
+
+    /// Make a service start at boot or not, and start or stop it now.
+    fn set_service(
+        &self,
+        runner: &dyn Runner,
+        service: Service,
+        enabled: bool,
+        running: bool,
+    ) -> Result<()>;
 
     /// Remove the running zram device and, if `on`, create it again from the
     /// saved config.

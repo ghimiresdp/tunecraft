@@ -134,9 +134,18 @@ pub fn plan(ctx: &Ctx, registry: &Registry, current: &State, changes: &[Change])
         ));
     }
 
+    // Nor may a service that was masked or removed later.
+    let mut ops = Vec::with_capacity(needed.len());
+    for op in needed {
+        match service_blocker(ctx, &op)? {
+            Some(why) => notes.push(why),
+            None => ops.push(op),
+        }
+    }
+
     Ok(Plan {
         changes: changes.to_vec(),
-        ops: needed,
+        ops,
         notes,
         state,
     })
@@ -150,9 +159,38 @@ pub(crate) fn is_noop(ctx: &Ctx, op: &Op) -> Result<bool> {
         Op::WriteKernelParam { path, value } => {
             ctx.read_trimmed(path)?.as_deref() == Some(value.trim())
         }
-        Op::Run { .. } => false,
+        Op::SetService {
+            service,
+            enabled,
+            running,
+        } => ctx
+            .backend()?
+            .service(ctx, *service)?
+            .matches(*enabled, *running),
         Op::SetZram { device } => zram::matches(&zram::live(ctx)?, device),
     })
+}
+
+/// Why the op cannot turn a service on, if it wants to and cannot.
+pub(crate) fn service_blocker(ctx: &Ctx, op: &Op) -> Result<Option<String>> {
+    match op {
+        Op::SetService {
+            service,
+            enabled,
+            running,
+        } if *enabled || *running => Ok(ctx.backend()?.service(ctx, *service)?.blocker()),
+        _ => Ok(None),
+    }
+}
+
+/// `on` or `off`, or how now and the next boot differ.
+pub(crate) fn describe_service(enabled: bool, running: Option<bool>) -> &'static str {
+    match (enabled, running.unwrap_or(enabled)) {
+        (true, true) => "on",
+        (false, false) => "off",
+        (true, false) => "on at boot but stopped now",
+        (false, true) => "off at boot but running now",
+    }
 }
 
 /// A human-readable description of one op, with a diff for file changes.
@@ -179,7 +217,24 @@ pub fn describe(ctx: &Ctx, op: &Op) -> Result<String> {
             let old = ctx.read_trimmed(path)?.unwrap_or_else(|| "?".into());
             format!("set {} {old} -> {value} (now)", path.display())
         }
-        Op::Run { program, args } => format!("run {} {}", program.binary(), args.join(" ")),
+        Op::SetService {
+            service,
+            enabled,
+            running,
+        } => {
+            let old = ctx.backend()?.service(ctx, *service)?;
+            format!(
+                "set {} {} -> {}{}",
+                old.name,
+                describe_service(old.enabled(), old.running),
+                describe_service(*enabled, Some(*running)),
+                if enabled == running {
+                    " (now and at boot)"
+                } else {
+                    ""
+                }
+            )
+        }
         Op::SetZram { device } => format!(
             "restart zram0: {} -> {} (now)",
             zram::describe(&zram::live(ctx)?),
