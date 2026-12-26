@@ -1,13 +1,15 @@
-//! Terminal UI. For now a read-only browser of every module and setting,
-//! opened on an About page; editing (with the sudo handoff described in
-//! ARCHITECTURE.md) comes next.
+//! Terminal UI: a browser of every module and setting, opened on an About
+//! page. Enter edits the selected setting in place and saves it, through sudo
+//! when needed (see "TUI apply" in ARCHITECTURE.md).
+
+mod apply;
 
 use std::io;
 
 use anyhow::Result;
 use ratatui::crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, MouseButton,
-    MouseEvent, MouseEventKind,
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
@@ -18,10 +20,15 @@ use ratatui::{DefaultTerminal, Frame};
 use tunecraft_core::{
     about::{About, Section},
     ctx::Ctx,
-    model::{SettingSpec, SettingState, Support, Value},
+    model::{Kind, SettingSpec, SettingState, Support, Value},
     modules::Registry,
+    planner::{self, Change, Plan},
     state::State,
 };
+
+/// Position and width of the Current column, where values are edited.
+const CURRENT_COLUMN: usize = 1;
+const CURRENT_WIDTH: u16 = 8;
 
 struct ModuleView {
     title: &'static str,
@@ -43,6 +50,24 @@ enum Page {
     Module(usize),
 }
 
+/// The value being typed into the Current cell of the selected setting.
+struct Editor {
+    spec: SettingSpec,
+    input: String,
+    /// Still the value the editor opened with: typing replaces it, and Enter
+    /// closes the editor without saving.
+    untouched: bool,
+    /// Why the last Enter did not save.
+    error: Option<String>,
+}
+
+/// What the event loop has to do after a key press.
+enum Action {
+    Continue,
+    Quit,
+    Apply(Plan),
+}
+
 struct App {
     about: About,
     modules: Vec<ModuleView>,
@@ -55,6 +80,9 @@ struct App {
     /// First line of the About page in view, when it is taller than its pane.
     about_scroll: u16,
     system: String,
+    editor: Option<Editor>,
+    /// Result of the last edit, shown in the footer until the next key press.
+    message: Option<Line<'static>>,
 }
 
 fn load_modules(ctx: &Ctx, registry: &Registry) -> Result<Vec<ModuleView>> {
@@ -97,7 +125,16 @@ impl App {
                 "{} · {} · backend: {backend}",
                 platform.os.pretty_name, platform.init
             ),
+            editor: None,
+            message: None,
         })
+    }
+
+    /// Read the system again after a change, keeping the selection.
+    fn reload(&mut self, ctx: &Ctx, registry: &Registry) -> Result<()> {
+        self.modules = load_modules(ctx, registry)?;
+        self.about = About::gather(ctx);
+        Ok(())
     }
 }
 
@@ -113,14 +150,19 @@ pub fn run(ctx: &Ctx, registry: &Registry) -> Result<()> {
     }));
     let result = execute!(io::stdout(), EnableMouseCapture)
         .map_err(anyhow::Error::from)
-        .and_then(|()| app.event_loop(&mut terminal));
+        .and_then(|()| app.event_loop(&mut terminal, ctx, registry));
     let _ = execute!(io::stdout(), DisableMouseCapture);
     ratatui::restore();
     result
 }
 
 impl App {
-    fn event_loop(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+    fn event_loop(
+        &mut self,
+        terminal: &mut DefaultTerminal,
+        ctx: &Ctx,
+        registry: &Registry,
+    ) -> Result<()> {
         loop {
             terminal.draw(|frame| self.draw(frame))?;
             let key = match event::read()? {
@@ -131,22 +173,137 @@ impl App {
                 }
                 _ => continue,
             };
-            match key.code {
-                KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
-                KeyCode::Tab
-                | KeyCode::BackTab
-                | KeyCode::Left
-                | KeyCode::Right
-                | KeyCode::Char('h')
-                | KeyCode::Char('l') => {
-                    self.focus = match self.focus {
-                        Focus::Modules => Focus::Settings,
-                        Focus::Settings => Focus::Modules,
-                    }
+            match self.on_key(key, ctx, registry) {
+                Action::Continue => {}
+                Action::Quit => return Ok(()),
+                Action::Apply(plan) => {
+                    let result = if apply::needs_sudo(ctx) {
+                        apply::with_sudo(terminal, &plan)?
+                    } else {
+                        apply::in_process(ctx, &plan)
+                    };
+                    self.finish_edit(result);
+                    self.reload(ctx, registry)?;
                 }
-                KeyCode::Down | KeyCode::Char('j') => self.step(1),
-                KeyCode::Up | KeyCode::Char('k') => self.step(-1),
-                _ => {}
+            }
+        }
+    }
+
+    fn on_key(&mut self, key: KeyEvent, ctx: &Ctx, registry: &Registry) -> Action {
+        self.message = None;
+        if self.editor.is_some() {
+            return self.on_editor_key(key, ctx, registry);
+        }
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => return Action::Quit,
+            KeyCode::Tab
+            | KeyCode::BackTab
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Char('h')
+            | KeyCode::Char('l') => {
+                self.focus = match self.focus {
+                    Focus::Modules => Focus::Settings,
+                    Focus::Settings => Focus::Modules,
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => self.step(1),
+            KeyCode::Up | KeyCode::Char('k') => self.step(-1),
+            KeyCode::Enter => match self.focus {
+                Focus::Modules => self.focus = Focus::Settings,
+                Focus::Settings => self.start_edit(ctx),
+            },
+            _ => {}
+        }
+        Action::Continue
+    }
+
+    fn on_editor_key(&mut self, key: KeyEvent, ctx: &Ctx, registry: &Registry) -> Action {
+        let Some(editor) = &mut self.editor else {
+            return Action::Continue;
+        };
+        match key.code {
+            KeyCode::Esc => self.close_editor(),
+            KeyCode::Enter if editor.untouched => self.close_editor(),
+            KeyCode::Enter => match editor.plan(ctx, registry) {
+                Ok(plan) if plan.is_empty() => {
+                    self.close_editor();
+                    self.message = Some("Nothing to do: the system already matches.".into());
+                }
+                Ok(plan) => return Action::Apply(plan),
+                Err(err) => editor.error = Some(err),
+            },
+            KeyCode::Backspace => {
+                editor.input.pop();
+                editor.untouched = false;
+                editor.error = None;
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                if editor.untouched {
+                    editor.input.clear();
+                }
+                editor.input.push(c);
+                editor.untouched = false;
+                editor.error = None;
+            }
+            _ => {}
+        }
+        Action::Continue
+    }
+
+    /// The selected setting, unless the About page or an error is shown.
+    fn selected_setting(&self) -> Option<&(SettingSpec, SettingState)> {
+        let Page::Module(index) = self.page() else {
+            return None;
+        };
+        let rows = self.modules[index].settings.as_ref().ok()?;
+        rows.get(self.settings_table.selected()?)
+    }
+
+    fn start_edit(&mut self, ctx: &Ctx) {
+        let (Page::Module(index), Some((spec, s))) = (self.page(), self.selected_setting()) else {
+            return;
+        };
+        let support = &self.modules[index].support;
+        let refusal = if *support != Support::Supported {
+            Some(format!("Cannot edit: {support}"))
+        } else {
+            ctx.backend().err().map(|e| format!("Cannot edit: {e}"))
+        };
+        if let Some(why) = refusal {
+            self.message = Some(Line::from(why).red());
+            return;
+        }
+        let shown = s.current.as_ref().or(s.persisted.as_ref());
+        self.editor = Some(Editor {
+            spec: *spec,
+            input: shown.map(Value::to_string).unwrap_or_default(),
+            untouched: true,
+            error: None,
+        });
+        self.settings_table.select_column(Some(CURRENT_COLUMN));
+    }
+
+    fn close_editor(&mut self) {
+        self.editor = None;
+        self.settings_table.select_column(None);
+    }
+
+    /// Close the editor after a save; keep it open to retry after a failure.
+    fn finish_edit(&mut self, result: Result<String, String>) {
+        match result {
+            Ok(done) => {
+                self.close_editor();
+                self.message = Some(Line::from(done).green());
+            }
+            Err(err) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.error = Some(err);
+                }
             }
         }
     }
@@ -228,6 +385,9 @@ impl App {
     }
 
     fn on_mouse(&mut self, mouse: MouseEvent) {
+        if self.editor.is_some() {
+            return; // The row being edited must stay selected.
+        }
         let pos = Position::new(mouse.column, mouse.row);
         let pane = if self.modules_area.contains(pos) {
             Focus::Modules
@@ -311,10 +471,14 @@ impl App {
                 let header = Row::new(["Setting", "Current", "Saved", "Default", "Recommended"])
                     .style(Style::new().add_modifier(Modifier::BOLD));
                 let body = rows.iter().map(|(spec, s)| {
+                    let current = match &self.editor {
+                        Some(editor) if editor.spec.key == spec.key => editor.cell(),
+                        _ => show(&s.current),
+                    };
                     let mark = if s.managed { "* " } else { "  " };
                     let row = Row::new(vec![
                         format!("{mark}{}", spec.title),
-                        show(&s.current),
+                        current,
                         show(&s.persisted),
                         show(&s.default),
                         s.recommended
@@ -332,7 +496,7 @@ impl App {
                     body,
                     [
                         Constraint::Min(28),
-                        Constraint::Length(8),
+                        Constraint::Length(CURRENT_WIDTH),
                         Constraint::Length(8),
                         Constraint::Length(8),
                         Constraint::Length(12),
@@ -340,7 +504,11 @@ impl App {
                 )
                 .header(header)
                 .block(block)
-                .row_highlight_style(selection(self.focus == Focus::Settings));
+                // While editing, only the edited cell gets the bright bar.
+                .row_highlight_style(selection(
+                    self.focus == Focus::Settings && self.editor.is_none(),
+                ))
+                .cell_highlight_style(selection(true));
                 frame.render_stateful_widget(table, right, &mut self.settings_table);
             }
             Err(err) => frame.render_widget(
@@ -352,10 +520,15 @@ impl App {
         }
 
         // Details of the selected setting.
+        let title = if self.editor.is_some() {
+            " New value "
+        } else {
+            " Details "
+        };
         frame.render_widget(
             Paragraph::new(self.detail_lines())
                 .wrap(Wrap { trim: true })
-                .block(Block::bordered().title(" Details ")),
+                .block(pane(title, self.editor.is_some())),
             details,
         );
         self.draw_footer(frame, footer);
@@ -435,26 +608,37 @@ impl App {
     }
 
     fn draw_footer(&self, frame: &mut Frame, footer: Rect) {
-        frame.render_widget(
+        let line = if self.editor.is_some() {
+            Line::from(" Enter save · Esc cancel").dim()
+        } else if let Some(message) = &self.message {
+            let mut line = message.clone();
+            line.spans.insert(0, " ".into());
+            line
+        } else {
             Line::from(format!(
-                " ↑↓/click select · Tab switch · q quit │ {} │ view only, use `tune set`",
+                " ↑↓/click select · Tab switch · Enter edit · q quit │ {}",
                 self.system
             ))
-            .dim(),
-            footer,
-        );
+            .dim()
+        };
+        frame.render_widget(line, footer);
     }
 
     fn detail_lines(&self) -> Vec<Line<'static>> {
-        let Page::Module(index) = self.page() else {
+        let Some((spec, s)) = self.selected_setting() else {
             return Vec::new();
         };
-        let Ok(rows) = &self.modules[index].settings else {
-            return Vec::new();
-        };
-        let Some((spec, s)) = self.settings_table.selected().and_then(|i| rows.get(i)) else {
-            return Vec::new();
-        };
+        if let Some(editor) = &self.editor {
+            let mut lines = vec![
+                Line::from(format!("{}  ({})", spec.title, spec.key)).bold(),
+                Line::from(format!("Enter {}.", accepted(&spec.kind))),
+            ];
+            if let Some(err) = &editor.error {
+                lines.push(Line::from(err.clone()).red());
+            }
+            lines.push(Line::from(spec.help));
+            return lines;
+        }
         let mut lines = vec![
             Line::from(format!("{}  ({})", spec.title, spec.key)).bold(),
             Line::from(spec.help),
@@ -470,6 +654,36 @@ impl App {
             lines.push(Line::from(format!("Conflict: {conflict}")).yellow());
         }
         lines
+    }
+}
+
+impl Editor {
+    fn plan(&self, ctx: &Ctx, registry: &Registry) -> Result<Plan, String> {
+        let value = self.spec.kind.parse(&self.input)?;
+        let change = Change {
+            key: self.spec.key.to_owned(),
+            value,
+        };
+        State::load(ctx)
+            .and_then(|state| planner::plan(ctx, registry, &state, &[change]))
+            .map_err(|e| e.to_string())
+    }
+
+    /// The input with a cursor; its end when it is wider than the column.
+    fn cell(&self) -> String {
+        let room = usize::from(CURRENT_WIDTH) - 1;
+        let skip = self.input.chars().count().saturating_sub(room);
+        let tail: String = self.input.chars().skip(skip).collect();
+        format!("{tail}_")
+    }
+}
+
+/// What can be typed for a setting, to follow "Enter".
+fn accepted(kind: &Kind) -> String {
+    match kind {
+        Kind::Int { min, max } => format!("a whole number from {min} to {max}"),
+        Kind::Bool => "on or off".into(),
+        Kind::Choice { options } => format!("one of: {}", options.join(", ")),
     }
 }
 
@@ -608,5 +822,94 @@ mod tests {
         assert!(bottom.contains("Snapshots"), "{bottom}");
         assert!(bottom.contains("above (j/k or wheel)"), "{bottom}");
         assert!(!bottom.contains("more"), "{bottom}");
+    }
+
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    /// A writable copy of the fixture, with Swappiness selected.
+    fn editable() -> (tempfile::TempDir, Ctx, Registry, App) {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/fixtures/ubuntu-zram");
+        copy_dir(&fixture, dir.path());
+        let ctx = Ctx::new(dir.path()).unwrap();
+        let registry = Registry::builtin();
+        let mut app = App::new(&ctx, &registry).unwrap();
+        app.step(1);
+        app.on_key(KeyCode::Enter.into(), &ctx, &registry);
+        assert!(app.focus == Focus::Settings && app.editor.is_none());
+        (dir, ctx, registry, app)
+    }
+
+    fn type_text(app: &mut App, ctx: &Ctx, registry: &Registry, text: &str) {
+        for c in text.chars() {
+            app.on_key(KeyCode::Char(c).into(), ctx, registry);
+        }
+    }
+
+    #[test]
+    fn enter_edits_and_saves_a_value() {
+        let (_dir, ctx, registry, mut app) = editable();
+        app.on_key(KeyCode::Enter.into(), &ctx, &registry);
+        type_text(&mut app, &ctx, &registry, "150");
+        let editing = screen(&mut app, 110, 30);
+        assert!(editing.contains("150_"), "{editing}");
+        assert!(editing.contains("from 0 to 200"), "{editing}");
+
+        let Action::Apply(plan) = app.on_key(KeyCode::Enter.into(), &ctx, &registry) else {
+            panic!("Enter should save");
+        };
+        app.finish_edit(apply::in_process(&ctx, &plan));
+        app.reload(&ctx, &registry).unwrap();
+
+        assert!(app.editor.is_none());
+        let (_, s) = app.selected_setting().unwrap();
+        assert_eq!(s.current, Some(Value::Int(150)));
+        assert_eq!(s.persisted, Some(Value::Int(150)));
+        assert!(s.managed);
+        let saved = screen(&mut app, 110, 30);
+        assert!(saved.contains("Saved memory.swappiness=150"), "{saved}");
+    }
+
+    #[test]
+    fn a_bad_value_keeps_the_editor_open() {
+        let (_dir, ctx, registry, mut app) = editable();
+        app.on_key(KeyCode::Enter.into(), &ctx, &registry);
+        type_text(&mut app, &ctx, &registry, "201");
+        let action = app.on_key(KeyCode::Enter.into(), &ctx, &registry);
+        assert!(matches!(action, Action::Continue));
+        let text = screen(&mut app, 80, 24);
+        assert!(text.contains("201 is outside 0..=200"), "{text}");
+
+        // Fixing the input clears the error.
+        app.on_key(KeyCode::Backspace.into(), &ctx, &registry);
+        assert_eq!(app.editor.as_ref().unwrap().input, "20");
+        assert!(app.editor.as_ref().unwrap().error.is_none());
+    }
+
+    #[test]
+    fn escape_and_an_untouched_enter_save_nothing() {
+        let (_dir, ctx, registry, mut app) = editable();
+        app.on_key(KeyCode::Enter.into(), &ctx, &registry);
+        type_text(&mut app, &ctx, &registry, "q1");
+        assert_eq!(app.editor.as_ref().unwrap().input, "q1", "q must not quit");
+        let action = app.on_key(KeyCode::Esc.into(), &ctx, &registry);
+        assert!(matches!(action, Action::Continue) && app.editor.is_none());
+
+        app.on_key(KeyCode::Enter.into(), &ctx, &registry);
+        let action = app.on_key(KeyCode::Enter.into(), &ctx, &registry);
+        assert!(matches!(action, Action::Continue) && app.editor.is_none());
+        assert!(!ctx.exists("/etc/tunecraft/state.toml"));
     }
 }
