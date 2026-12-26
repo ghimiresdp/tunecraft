@@ -895,6 +895,7 @@ fn accepted(kind: &Kind) -> String {
         Kind::Int { min, max } => format!("a whole number from {min} to {max}"),
         Kind::Bool => "on or off".into(),
         Kind::Choice { options } => format!("one of: {}", options.join(", ")),
+        Kind::Size { .. } => "a size such as 8G or 512M, or off".into(),
     }
 }
 
