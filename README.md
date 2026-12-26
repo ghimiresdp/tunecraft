@@ -30,7 +30,7 @@ This installs the latest release, or updates to it, on any x86_64 or arm64
 Linux. It needs no Rust:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/ghimiresdp/tunecraft/main/scripts/install.sh | sh
+curl -fsSL https://github.com/ghimiresdp/tunecraft/releases/latest/download/install.sh | sh
 ```
 
 [The script](scripts/install.sh) downloads a static binary, checks it against
@@ -40,7 +40,7 @@ variables change what it does:
 
 ```sh
 # a certain version, in another folder
-curl -fsSL https://raw.githubusercontent.com/ghimiresdp/tunecraft/main/scripts/install.sh |
+curl -fsSL https://github.com/ghimiresdp/tunecraft/releases/latest/download/install.sh |
   TUNE_VERSION=v0.1.0 TUNE_INSTALL_DIR=~/.local/bin sh
 ```
 

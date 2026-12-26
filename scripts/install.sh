@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install or update Tunecraft's `tune` command on Linux:
 #
-#   curl -fsSL https://raw.githubusercontent.com/ghimiresdp/tunecraft/main/scripts/install.sh | sh
+#   curl -fsSL https://github.com/ghimiresdp/tunecraft/releases/latest/download/install.sh | sh
 #
 # It downloads the latest release, checks it against the release's checksums and
 # puts it in /usr/local/bin, asking for your password through sudo if needed.
