@@ -59,10 +59,11 @@ cargo run -- --root tmp/fake set memory.swappiness=180 --dry-run
 `--host` only reads, needs no root and changes nothing on the machine. It
 copies the files Tunecraft reads and nothing else: `/etc/os-release`, the
 `vm.*` values and a few other `/proc` files, every `sysctl.d` folder, the state
-and config of zram, and Tunecraft's own state and snapshots if there are any.
-Paths that Tunecraft only checks for, like `/run/systemd/system`, become empty
-placeholders.
-`tune status` on the copy matches `tune status` on the machine.
+and config of zram, the fstrim timer, which disks support TRIM, and Tunecraft's
+own state and snapshots if there are any. Paths that Tunecraft only checks for,
+like `/run/systemd/system`, become empty placeholders.
+`tune status` on the copy matches `tune status` on the machine, except that it
+cannot tell whether a service is running and shows `-` for that.
 
 Running the script again resets the folder. It only ever deletes a folder it
 made, which it marks with a `.tunecraft-fake-root` file. The fixtures are
@@ -137,6 +138,11 @@ there. `multipass exec` sets `TERM=dumb`, which turns colour off.
    `zramctl` shows, also after a reboot; `sudo tune revert` brings the old
    device back. Try it with data in zram too, for example while a program that
    uses more memory than its limit runs under `systemd-run -p MemoryHigh=100M`.
+8. **fstrim.** After `sudo tune set fstrim.enabled=off`,
+   `systemctl status fstrim.timer` shows it disabled and inactive, also after a
+   reboot; `sudo tune revert` turns it on again. After
+   `sudo systemctl stop fstrim.timer`, `tune status` marks a managed timer `!`
+   and `sudo tune apply` starts it.
 
 Each `set`, `apply` and `revert` saves a snapshot of the old state in
 `/var/lib/tunecraft/snapshots/`; `tune snapshots` lists them. When you are

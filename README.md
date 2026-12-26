@@ -24,6 +24,7 @@ What works today, on distros with systemd:
 - **Memory:** swappiness, cache pressure, dirty-page limits, swap read-ahead.
 - **zram:** size, compression and swap priority, through
   [zram-generator](https://github.com/systemd/zram-generator).
+- **fstrim:** the weekly TRIM that keeps SSDs fast, on or off.
 
 Other init systems are detected and shown read-only. The roadmap in
 [ARCHITECTURE.md](ARCHITECTURE.md#roadmap) lists what comes next.
@@ -76,6 +77,7 @@ tune set memory.swappiness=180 --dry-run
 sudo tune set memory.swappiness=180 memory.page_cluster=0
 sudo tune apply                        # re-apply managed settings, fix drift
 sudo tune set zram.size=8G zram.algorithm=zstd
+sudo tune set fstrim.enabled=on
 tune snapshots
 tune revert --dry-run                  # preview the undo as a diff
 sudo tune revert                       # undo the last change

@@ -200,7 +200,7 @@ fn status(ctx: &Ctx, registry: &Registry, only: Option<&str>, json: bool) -> Res
             let recommended = s
                 .recommended
                 .as_ref()
-                .filter(|r| s.current.as_ref() != Some(&r.value))
+                .filter(|r| s.current.as_ref().or(s.persisted.as_ref()) != Some(&r.value))
                 .map(|r| r.value.to_string())
                 .unwrap_or_default();
             println!(
@@ -242,13 +242,10 @@ fn print_setting(title: &str, help: &str, s: &SettingState) {
     println!("  {help}");
     println!();
     println!("  current      {}", show(&s.current));
-    match &s.persisted_source {
-        Some(src) => println!(
-            "  saved        {} (in {})",
-            show(&s.persisted),
-            src.display()
-        ),
-        None => println!("  saved        - (no config file sets it)"),
+    match (&s.persisted, &s.persisted_source) {
+        (value, Some(src)) => println!("  saved        {} (in {})", show(value), src.display()),
+        (Some(value), None) => println!("  saved        {value}"),
+        (None, None) => println!("  saved        - (no config file sets it)"),
     }
     println!("  default      {}", show(&s.default));
     if let Some(r) = &s.recommended {

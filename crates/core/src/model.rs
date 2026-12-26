@@ -19,7 +19,7 @@ pub enum Value {
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Value::Bool(b) => write!(f, "{b}"),
+            Value::Bool(b) => f.write_str(if *b { "on" } else { "off" }),
             Value::Int(i) => write!(f, "{i}"),
             Value::Str(s) => f.write_str(s),
         }
@@ -208,6 +208,50 @@ pub enum Service {
     Earlyoom,
 }
 
+/// What a backend found out about a service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceStatus {
+    /// Its real name, e.g. `fstrim.timer`.
+    pub name: &'static str,
+    pub availability: Availability,
+    /// The file or link that starts it at boot, if one does.
+    pub enabled_by: Option<PathBuf>,
+    /// Whether it runs now; `None` if that is not known, as in a fake root.
+    pub running: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Availability {
+    Available,
+    /// Not installed.
+    Missing,
+    /// Blocked by the administrator, so that nothing can start it.
+    Masked,
+}
+
+impl ServiceStatus {
+    pub fn enabled(&self) -> bool {
+        self.enabled_by.is_some()
+    }
+
+    /// Whether it is already as wanted, as far as that is known.
+    pub fn matches(&self, enabled: bool, running: bool) -> bool {
+        self.enabled() == enabled && self.running.is_none_or(|now| now == running)
+    }
+
+    /// Why it cannot be turned on, if it cannot.
+    pub fn blocker(&self) -> Option<String> {
+        let name = self.name;
+        match self.availability {
+            Availability::Available => None,
+            Availability::Missing => Some(format!("{name} is not installed")),
+            Availability::Masked => Some(format!(
+                "{name} is masked; `sudo systemctl unmask {name}` allows it again"
+            )),
+        }
+    }
+}
+
 /// What a module wants, independent of the init system.
 ///
 /// Modules return these; a [`crate::platform::Backend`] decides how each one is
@@ -246,9 +290,11 @@ pub enum Op {
         path: PathBuf,
         value: String,
     },
-    Run {
-        program: Program,
-        args: Vec<String>,
+    /// Enable or disable a service at boot, and start or stop it now.
+    SetService {
+        service: Service,
+        enabled: bool,
+        running: bool,
     },
     /// Restart the zram swap device with its saved config, or turn it off.
     /// `device` is what that config creates, to tell whether a restart is
@@ -264,7 +310,7 @@ impl Op {
             Op::WriteFile { path, .. }
             | Op::RemoveFile { path }
             | Op::WriteKernelParam { path, .. } => Some(path),
-            Op::Run { .. } | Op::SetZram { .. } => None,
+            Op::SetService { .. } | Op::SetZram { .. } => None,
         }
     }
 }

@@ -36,6 +36,9 @@ pub enum Error {
     #[error("zram: {0}")]
     Zram(String),
 
+    #[error("{0}")]
+    Service(String),
+
     #[error("snapshot `{0}` not found")]
     SnapshotNotFound(String),
 

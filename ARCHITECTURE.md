@@ -20,7 +20,7 @@ flowchart TD
     subgraph plan ["planner::plan"]
         state["State<br/>wanted values"]
         intent["Intent<br/>Sysctl, Sysfs, Service, Zram<br/>(init-neutral)"]
-        op["Op<br/>WriteFile, RemoveFile,<br/>WriteKernelParam, Run, SetZram"]
+        op["Op<br/>WriteFile, RemoveFile,<br/>WriteKernelParam,<br/>SetService, SetZram"]
         result["Plan"]
         state -->|"Module::intents"| intent
         intent -->|"Backend::lower"| op
@@ -37,13 +37,13 @@ flowchart TD
 
 Rules that keep this extensible:
 
-- **Modules never touch the system.** They read through `Ctx` and return
-  `Intent`s. Tests run them against fixture folders.
+- **Modules never touch the system.** They read through `Ctx` and the backend,
+  and return `Intent`s. Tests run them against fixture folders.
 - **The state file is the source of truth.** `/etc/tunecraft/state.toml` holds
   every managed value; the files Tunecraft owns are rendered from it in full, so
   `apply` is idempotent and a state file can be copied to other machines.
 - **Ops are data.** A plan can be printed, serialized (`--json`), validated
-  against an allowlist of paths and programs, and snapshotted before it runs.
+  against an allowlist of paths and services, and snapshotted before it runs.
   The future root helper will accept the same ops and run the same validation.
 - **Frontends only call core.** CLI, TUI and a future GUI share every rule.
 
@@ -61,6 +61,23 @@ The steps are in the docs of `crates/core/src/platform/mod.rs`.
 
 On a system without a backend, Tunecraft still reads every setting but refuses
 to change any of them (`Error::NoBackend`).
+
+## Services
+
+A module names a service by its role (`Service::Fstrim`), and the backend knows
+its real name. `Backend::service` works out from the unit files whether it is
+installed, masked and started at boot. Whether it runs _now_ is not in any file
+for a timer, so the backend asks `systemctl is-active`, the only program that
+Tunecraft runs to read something. In a fake root that is unknown.
+
+`Op::SetService` says both whether the service starts at boot and whether it
+runs now, so a revert can also bring back one that was enabled but stopped.
+
+- The executor checks the service afterwards and rolls back if it is not as
+  planned. systemd skips a unit whose conditions are not met, for example in a
+  container, and does not call that an error.
+- A service that was masked or removed after Tunecraft started managing it is
+  left out of the plan, with a note, so `tune apply` still does the rest.
 
 ## zram
 
@@ -93,8 +110,7 @@ TUI calls `executor::apply` itself.
 
 1. [x] Foundation: Ctx, platform detection, executor, snapshots, memory module,
        CLI, read-only TUI.
-2. [ ] zram (done), journald, fstrim modules (first use of `Service` intents;
-       snapshots must record service state).
+2. [ ] zram (done), fstrim (done), journald modules.
 3. [x] TUI editing and the sudo handoff.
 4. [ ] THP, I/O scheduler, CPU (read-only when TLP, power-profiles-daemon, tuned
        or auto-cpufreq is present), OOM.
