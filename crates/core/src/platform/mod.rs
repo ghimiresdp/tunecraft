@@ -27,6 +27,7 @@ pub use systemd::SystemdBackend;
 
 use crate::ctx::{Ctx, rooted};
 use crate::error::Result;
+use crate::executor::Runner;
 use crate::model::{Intent, Op};
 
 /// First line of every file Tunecraft owns.
@@ -174,6 +175,10 @@ pub trait Backend: Send + Sync {
     /// are dropped later by the planner, so a backend can always emit the
     /// complete set (for example, rewrite its whole sysctl file).
     fn lower(&self, ctx: &Ctx, intents: &[Intent]) -> Result<Vec<Op>>;
+
+    /// Remove the running zram device and, if `on`, create it again from the
+    /// saved config.
+    fn restart_zram(&self, ctx: &Ctx, runner: &dyn Runner, on: bool) -> Result<()>;
 }
 
 pub fn backend_for(init: InitSystem) -> Option<Box<dyn Backend>> {

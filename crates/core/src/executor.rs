@@ -17,6 +17,7 @@ use crate::error::{Error, Result};
 use crate::model::{Op, Program};
 use crate::planner::Plan;
 use crate::snapshot::{self, Manifest};
+use crate::zram;
 
 /// Folders Tunecraft may write files in. Backends for other init systems add
 /// theirs here (e.g. `/etc/local.d/` for OpenRC).
@@ -34,6 +35,12 @@ const KERNEL_PREFIXES: &[&str] = &["/proc/sys/", "/sys/"];
 /// never call the real `systemctl`.
 pub trait Runner {
     fn run(&self, program: Program, args: &[String]) -> Result<()>;
+
+    /// Whether programs are only recorded, so nothing they would do can be
+    /// waited for or checked.
+    fn simulated(&self) -> bool {
+        false
+    }
 }
 
 pub struct HostRunner;
@@ -76,6 +83,10 @@ impl Runner for RecordingRunner {
         self.calls.borrow_mut().push(cmd);
         Ok(())
     }
+
+    fn simulated(&self) -> bool {
+        true
+    }
 }
 
 /// Reject ops outside the allowed paths, relative paths and `..`.
@@ -83,7 +94,8 @@ pub fn validate(op: &Op) -> Result<()> {
     let (path, allowed) = match op {
         Op::WriteFile { path, .. } | Op::RemoveFile { path } => (path, WRITABLE_PREFIXES),
         Op::WriteKernelParam { path, .. } => (path, KERNEL_PREFIXES),
-        Op::Run { .. } => return Ok(()), // `Program` is already a closed list.
+        // `Program` is already a closed list, and zram is always `zram0`.
+        Op::Run { .. } | Op::SetZram { .. } => return Ok(()),
     };
     let ok = path.is_absolute()
         && !path.components().any(|c| c == Component::ParentDir)
@@ -106,7 +118,7 @@ pub fn apply(ctx: &Ctx, plan: &Plan, runner: &dyn Runner) -> Result<Option<Manif
     }
     let manifest = snapshot::create(ctx, &plan.ops, &plan.label())?;
     for op in &plan.ops {
-        if let Err(err) = run_op(ctx, op, runner) {
+        if let Err(err) = run_op(ctx, op, runner).and_then(|()| verify(ctx, op, runner)) {
             // Best effort: the original error matters more than a restore error.
             let _ = snapshot::restore(ctx, &manifest, runner);
             return Err(Error::RolledBack {
@@ -116,6 +128,14 @@ pub fn apply(ctx: &Ctx, plan: &Plan, runner: &dyn Runner) -> Result<Option<Manif
         }
     }
     Ok(Some(manifest))
+}
+
+/// Check an op that can fail without an error.
+fn verify(ctx: &Ctx, op: &Op, runner: &dyn Runner) -> Result<()> {
+    match op {
+        Op::SetZram { device } if !runner.simulated() => zram::verify(ctx, device),
+        _ => Ok(()),
+    }
 }
 
 pub(crate) fn run_op(ctx: &Ctx, op: &Op, runner: &dyn Runner) -> Result<()> {
@@ -131,6 +151,7 @@ pub(crate) fn run_op(ctx: &Ctx, op: &Op, runner: &dyn Runner) -> Result<()> {
             fs::write(ctx.path(path), value).map_err(|e| Error::io(path, e))
         }
         Op::Run { program, args } => runner.run(*program, args),
+        Op::SetZram { device } => ctx.backend()?.restart_zram(ctx, runner, device.is_some()),
     }
 }
 

@@ -264,8 +264,10 @@ fn execute(ctx: &Ctx, plan: &Plan, dry_run: bool, yes: bool, json: bool) -> Resu
     if plan.is_empty() {
         if json {
             println!("{}", serde_json::to_string_pretty(plan)?);
-        } else {
+        } else if plan.notes.is_empty() {
             println!("Nothing to do: the system already matches.");
+        } else {
+            print_notes(plan);
         }
         return Ok(());
     }
@@ -274,6 +276,7 @@ fn execute(ctx: &Ctx, plan: &Plan, dry_run: bool, yes: bool, json: bool) -> Resu
     } else {
         println!("Plan:");
         print_ops(ctx, &plan.ops)?;
+        print_notes(plan);
     }
     if dry_run {
         return Ok(());
@@ -299,6 +302,12 @@ fn runner(ctx: &Ctx) -> Box<dyn Runner> {
             echo: true,
             ..Default::default()
         })
+    }
+}
+
+fn print_notes(plan: &Plan) {
+    for note in &plan.notes {
+        println!("Note: {note}");
     }
 }
 

@@ -5,6 +5,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::zram::ZramDevice;
+
 /// A setting value. Kept small on purpose; sizes are strings like `8G`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -218,6 +220,13 @@ pub enum Intent {
     Sysfs { path: PathBuf, value: String },
     /// Enable and start, or disable and stop, a service.
     Service { service: Service, enabled: bool },
+    /// The zram swap device. `None` leaves a value to the rest of the config;
+    /// a size of 0 turns zram off.
+    Zram {
+        size_mib: Option<u64>,
+        algorithm: Option<String>,
+        priority: Option<i64>,
+    },
 }
 
 /// A concrete step the executor runs. Plain data, so a plan can be shown,
@@ -241,6 +250,12 @@ pub enum Op {
         program: Program,
         args: Vec<String>,
     },
+    /// Restart the zram swap device with its saved config, or turn it off.
+    /// `device` is what that config creates, to tell whether a restart is
+    /// needed and whether it worked.
+    SetZram {
+        device: Option<ZramDevice>,
+    },
 }
 
 impl Op {
@@ -249,7 +264,7 @@ impl Op {
             Op::WriteFile { path, .. }
             | Op::RemoveFile { path }
             | Op::WriteKernelParam { path, .. } => Some(path),
-            Op::Run { .. } => None,
+            Op::Run { .. } | Op::SetZram { .. } => None,
         }
     }
 }

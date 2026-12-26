@@ -12,6 +12,7 @@ use crate::error::{Error, Result};
 use crate::executor::{self, Runner, write_atomic};
 use crate::model::Op;
 use crate::planner;
+use crate::zram::{self, ZramDevice};
 
 pub const SNAPSHOT_DIR: &str = "/var/lib/tunecraft/snapshots";
 
@@ -22,6 +23,9 @@ pub struct Manifest {
     pub label: String,
     pub files: Vec<FileBackup>,
     pub params: Vec<ParamBackup>,
+    /// Set if the plan restarts zram.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zram: Option<ZramBackup>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,7 +41,14 @@ pub struct ParamBackup {
     pub previous: String,
 }
 
-/// Save the current content of every file and kernel value the ops touch.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ZramBackup {
+    /// The running device; `None` if zram was off.
+    pub previous: Option<ZramDevice>,
+}
+
+/// Save the current content of every file and kernel value the ops touch,
+/// and what the zram device looks like if they restart it.
 pub fn create(ctx: &Ctx, ops: &[Op], label: &str) -> Result<Manifest> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -56,6 +67,7 @@ pub fn create(ctx: &Ctx, ops: &[Op], label: &str) -> Result<Manifest> {
 
     let mut files = Vec::new();
     let mut params = Vec::new();
+    let mut zram = None;
     let mut seen = BTreeSet::new();
     for op in ops {
         match op {
@@ -90,6 +102,11 @@ pub fn create(ctx: &Ctx, ops: &[Op], label: &str) -> Result<Manifest> {
             // TODO: record whether services were enabled, so revert can undo
             // `systemctl enable/disable` once modules start using services.
             Op::Run { .. } => {}
+            Op::SetZram { .. } => {
+                zram = Some(ZramBackup {
+                    previous: zram::live(ctx)?,
+                });
+            }
         }
     }
 
@@ -99,6 +116,7 @@ pub fn create(ctx: &Ctx, ops: &[Op], label: &str) -> Result<Manifest> {
         label: label.to_owned(),
         files,
         params,
+        zram,
     };
     let json = serde_json::to_string_pretty(&manifest).map_err(|e| Error::State(e.to_string()))?;
     let path = dir.join("manifest.json");
@@ -106,7 +124,7 @@ pub fn create(ctx: &Ctx, ops: &[Op], label: &str) -> Result<Manifest> {
     Ok(manifest)
 }
 
-/// The ops that put files and kernel values back as they were when the
+/// The ops that put files, kernel values and zram back as they were when the
 /// snapshot was taken, leaving out any that would change nothing. Show them
 /// with [`planner::describe`](crate::planner::describe) to preview a revert.
 pub fn restore_ops(ctx: &Ctx, manifest: &Manifest) -> Result<Vec<Op>> {
@@ -138,6 +156,10 @@ pub fn restore_ops(ctx: &Ctx, manifest: &Manifest) -> Result<Vec<Op>> {
         path: param.path.clone(),
         value: param.previous.clone(),
     }));
+    // After the files, because zram is set up from them.
+    ops.extend(manifest.zram.iter().map(|zram| Op::SetZram {
+        device: zram.previous.clone(),
+    }));
 
     let mut needed = Vec::with_capacity(ops.len());
     for op in ops {
@@ -168,6 +190,13 @@ pub fn revert(ctx: &Ctx, id: &str, runner: &dyn Runner) -> Result<Option<Manifes
     // A manifest is only data on disk: hold it to the same allowlist as a plan.
     for op in &ops {
         executor::validate(op)?;
+    }
+    if ops.iter().any(|op| matches!(op, Op::SetZram { .. }))
+        && let Some(why) = zram::restart_blocker(ctx)?
+    {
+        return Err(Error::Zram(format!(
+            "cannot be restarted to revert it: {why}; close some programs first"
+        )));
     }
     let before = create(ctx, &ops, &format!("before revert to {id}"))?;
     for op in &ops {

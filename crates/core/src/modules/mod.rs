@@ -1,6 +1,7 @@
 //! Tuning modules. Each one owns a group of settings under one key prefix.
 
 pub mod memory;
+pub mod zram;
 
 use std::collections::BTreeMap;
 
@@ -34,7 +35,7 @@ pub struct Registry {
 impl Registry {
     pub fn builtin() -> Self {
         Self {
-            modules: vec![Box::new(memory::Memory)],
+            modules: vec![Box::new(memory::Memory), Box::new(zram::Zram)],
         }
     }
 

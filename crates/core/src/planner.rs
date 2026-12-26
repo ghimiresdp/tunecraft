@@ -7,6 +7,7 @@ use crate::error::{Error, Result};
 use crate::model::{Op, Support, Value};
 use crate::modules::Registry;
 use crate::state::{STATE_FILE, State};
+use crate::zram;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Change {
@@ -19,6 +20,9 @@ pub struct Plan {
     pub changes: Vec<Change>,
     /// Only ops that change something.
     pub ops: Vec<Op>,
+    /// What the user should know about the plan, e.g. why a part of it has to
+    /// wait for the next boot.
+    pub notes: Vec<String>,
     /// The managed state after the plan is applied.
     pub state: State,
 }
@@ -117,9 +121,23 @@ pub fn plan(ctx: &Ctx, registry: &Registry, current: &State, changes: &[Change])
         }
     }
 
+    // Do not fail here: the setting can still be saved, and a busy zram must
+    // not get in the way of changing something else.
+    let mut notes = Vec::new();
+    let restarts_zram = |op: &Op| matches!(op, Op::SetZram { .. });
+    if needed.iter().any(restarts_zram)
+        && let Some(why) = zram::restart_blocker(ctx)?
+    {
+        needed.retain(|op| !restarts_zram(op));
+        notes.push(format!(
+            "zram is not restarted now: {why}. Its saved settings apply at the next boot, or with `sudo tune apply` once more memory is free."
+        ));
+    }
+
     Ok(Plan {
         changes: changes.to_vec(),
         ops: needed,
+        notes,
         state,
     })
 }
@@ -133,6 +151,7 @@ pub(crate) fn is_noop(ctx: &Ctx, op: &Op) -> Result<bool> {
             ctx.read_trimmed(path)?.as_deref() == Some(value.trim())
         }
         Op::Run { .. } => false,
+        Op::SetZram { device } => zram::matches(&zram::live(ctx)?, device),
     })
 }
 
@@ -161,6 +180,11 @@ pub fn describe(ctx: &Ctx, op: &Op) -> Result<String> {
             format!("set {} {old} -> {value} (now)", path.display())
         }
         Op::Run { program, args } => format!("run {} {}", program.binary(), args.join(" ")),
+        Op::SetZram { device } => format!(
+            "restart zram0: {} -> {} (now)",
+            zram::describe(&zram::live(ctx)?),
+            zram::describe(device)
+        ),
     })
 }
 
