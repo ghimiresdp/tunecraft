@@ -1,27 +1,41 @@
-//! Terminal UI. For now a read-only browser of every module and setting,
-//! opened on an About page; editing (with the sudo handoff described in
-//! ARCHITECTURE.md) comes next.
+//! Terminal UI: a browser of every module and setting, opened on an About
+//! page. Enter opens a dialog to change the selected setting, which saves
+//! through sudo when needed (see "TUI apply" in ARCHITECTURE.md).
+
+mod apply;
 
 use std::io;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use ratatui::crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, MouseButton,
-    MouseEvent, MouseEventKind,
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style, Stylize};
 use ratatui::text::Line;
-use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{
+    Block, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap,
+};
 use ratatui::{DefaultTerminal, Frame};
 use tunecraft_core::{
     about::{About, Section},
     ctx::Ctx,
-    model::{SettingSpec, SettingState, Support, Value},
+    model::{Kind, SettingSpec, SettingState, Support, Value},
     modules::Registry,
+    planner::{self, Change, Plan},
     state::State,
 };
+
+/// Size of the edit dialog, borders included.
+const DIALOG_WIDTH: u16 = 62;
+const DIALOG_HEIGHT: u16 = 11;
+
+/// Longest time between the two clicks of a double-click. Terminals report
+/// only single clicks.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 struct ModuleView {
     title: &'static str,
@@ -43,6 +57,35 @@ enum Page {
     Module(usize),
 }
 
+/// The part of the edit dialog that gets the keys, in Tab order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Control {
+    Input,
+    Save,
+    Cancel,
+}
+
+/// The dialog that changes the selected setting.
+struct Editor {
+    spec: SettingSpec,
+    input: String,
+    /// Still the value the dialog opened with: typing replaces it, and Enter
+    /// in the text box closes the dialog without saving.
+    untouched: bool,
+    /// Why the last attempt did not save.
+    error: Option<String>,
+    focus: Control,
+    /// Where the controls were drawn last, for mouse clicks.
+    areas: [(Control, Rect); 3],
+}
+
+/// What the event loop has to do after a key press or click.
+enum Action {
+    Continue,
+    Quit,
+    Apply(Plan),
+}
+
 struct App {
     about: About,
     modules: Vec<ModuleView>,
@@ -55,36 +98,43 @@ struct App {
     /// First line of the About page in view, when it is taller than its pane.
     about_scroll: u16,
     system: String,
+    editor: Option<Editor>,
+    /// Time and settings row of the last click, to notice a double-click.
+    last_click: Option<(Instant, usize)>,
+    /// Result of the last edit, shown in the footer until the next key press.
+    message: Option<Line<'static>>,
+}
+
+fn load_modules(ctx: &Ctx, registry: &Registry) -> Result<Vec<ModuleView>> {
+    let state = State::load(ctx)?;
+    Ok(registry
+        .modules()
+        .map(|module| ModuleView {
+            title: module.title(),
+            support: module.detect(ctx),
+            settings: module
+                .read(ctx, &state)
+                .map(|states| {
+                    states
+                        .into_iter()
+                        .filter_map(|s| {
+                            let spec = module.specs().iter().find(|spec| spec.key == s.key)?;
+                            Some((*spec, s))
+                        })
+                        .collect()
+                })
+                .map_err(|e| e.to_string()),
+        })
+        .collect())
 }
 
 impl App {
     fn new(ctx: &Ctx, registry: &Registry) -> Result<Self> {
-        let state = State::load(ctx)?;
-        let modules = registry
-            .modules()
-            .map(|module| ModuleView {
-                title: module.title(),
-                support: module.detect(ctx),
-                settings: module
-                    .read(ctx, &state)
-                    .map(|states| {
-                        states
-                            .into_iter()
-                            .filter_map(|s| {
-                                let spec = module.specs().iter().find(|spec| spec.key == s.key)?;
-                                Some((*spec, s))
-                            })
-                            .collect()
-                    })
-                    .map_err(|e| e.to_string()),
-            })
-            .collect();
-
         let platform = ctx.platform();
         let backend = ctx.backend().map(|b| b.name()).unwrap_or("read-only");
         Ok(App {
             about: About::gather(ctx),
-            modules,
+            modules: load_modules(ctx, registry)?,
             focus: Focus::Modules,
             module_list: ListState::default().with_selected(Some(0)),
             settings_table: TableState::default().with_selected(Some(0)),
@@ -95,7 +145,17 @@ impl App {
                 "{} · {} · backend: {backend}",
                 platform.os.pretty_name, platform.init
             ),
+            editor: None,
+            last_click: None,
+            message: None,
         })
+    }
+
+    /// Read the system again after a change, keeping the selection.
+    fn reload(&mut self, ctx: &Ctx, registry: &Registry) -> Result<()> {
+        self.modules = load_modules(ctx, registry)?;
+        self.about = About::gather(ctx);
+        Ok(())
     }
 }
 
@@ -111,40 +171,172 @@ pub fn run(ctx: &Ctx, registry: &Registry) -> Result<()> {
     }));
     let result = execute!(io::stdout(), EnableMouseCapture)
         .map_err(anyhow::Error::from)
-        .and_then(|()| app.event_loop(&mut terminal));
+        .and_then(|()| app.event_loop(&mut terminal, ctx, registry));
     let _ = execute!(io::stdout(), DisableMouseCapture);
     ratatui::restore();
     result
 }
 
 impl App {
-    fn event_loop(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+    fn event_loop(
+        &mut self,
+        terminal: &mut DefaultTerminal,
+        ctx: &Ctx,
+        registry: &Registry,
+    ) -> Result<()> {
         loop {
             terminal.draw(|frame| self.draw(frame))?;
-            let key = match event::read()? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => key,
-                Event::Mouse(mouse) => {
-                    self.on_mouse(mouse);
-                    continue;
+            let action = match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    self.on_key(key, ctx, registry)
                 }
+                Event::Mouse(mouse) => self.on_mouse(mouse, ctx, registry),
                 _ => continue,
             };
-            match key.code {
-                KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
-                KeyCode::Tab
-                | KeyCode::BackTab
-                | KeyCode::Left
-                | KeyCode::Right
-                | KeyCode::Char('h')
-                | KeyCode::Char('l') => {
-                    self.focus = match self.focus {
-                        Focus::Modules => Focus::Settings,
-                        Focus::Settings => Focus::Modules,
-                    }
+            match action {
+                Action::Continue => {}
+                Action::Quit => return Ok(()),
+                Action::Apply(plan) => {
+                    let result = if apply::needs_sudo(ctx) {
+                        apply::with_sudo(terminal, &plan)?
+                    } else {
+                        apply::in_process(ctx, &plan)
+                    };
+                    self.finish_edit(result);
+                    self.reload(ctx, registry)?;
                 }
-                KeyCode::Down | KeyCode::Char('j') => self.step(1),
-                KeyCode::Up | KeyCode::Char('k') => self.step(-1),
-                _ => {}
+            }
+        }
+    }
+
+    fn on_key(&mut self, key: KeyEvent, ctx: &Ctx, registry: &Registry) -> Action {
+        self.message = None;
+        if self.editor.is_some() {
+            return self.on_editor_key(key, ctx, registry);
+        }
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => return Action::Quit,
+            KeyCode::Tab
+            | KeyCode::BackTab
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Char('h')
+            | KeyCode::Char('l') => {
+                self.focus = match self.focus {
+                    Focus::Modules => Focus::Settings,
+                    Focus::Settings => Focus::Modules,
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => self.step(1),
+            KeyCode::Up | KeyCode::Char('k') => self.step(-1),
+            KeyCode::Enter => match self.focus {
+                Focus::Modules => self.focus = Focus::Settings,
+                Focus::Settings => self.start_edit(ctx),
+            },
+            _ => {}
+        }
+        Action::Continue
+    }
+
+    fn on_editor_key(&mut self, key: KeyEvent, ctx: &Ctx, registry: &Registry) -> Action {
+        let Some(editor) = &mut self.editor else {
+            return Action::Continue;
+        };
+        match (key.code, editor.focus) {
+            (KeyCode::Esc, _) => self.editor = None,
+            (KeyCode::Tab | KeyCode::Down, _) => editor.move_focus(1),
+            (KeyCode::BackTab | KeyCode::Up, _) => editor.move_focus(-1),
+            (KeyCode::Left | KeyCode::Right, Control::Save) => editor.focus = Control::Cancel,
+            (KeyCode::Left | KeyCode::Right, Control::Cancel) => editor.focus = Control::Save,
+            (KeyCode::Enter, Control::Input) if editor.untouched => self.editor = None,
+            (KeyCode::Enter, Control::Input)
+            | (KeyCode::Enter | KeyCode::Char(' '), Control::Save) => {
+                return self.save(ctx, registry);
+            }
+            (KeyCode::Enter | KeyCode::Char(' '), Control::Cancel) => self.editor = None,
+            (KeyCode::Backspace, Control::Input) => {
+                editor.input.pop();
+                editor.untouched = false;
+                editor.error = None;
+            }
+            (KeyCode::Char(c), Control::Input)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                if editor.untouched {
+                    editor.input.clear();
+                }
+                editor.input.push(c);
+                editor.untouched = false;
+                editor.error = None;
+            }
+            _ => {}
+        }
+        Action::Continue
+    }
+
+    /// Check the value in the dialog and plan the change.
+    fn save(&mut self, ctx: &Ctx, registry: &Registry) -> Action {
+        let Some(editor) = &mut self.editor else {
+            return Action::Continue;
+        };
+        match editor.plan(ctx, registry) {
+            Ok(plan) if plan.is_empty() => {
+                self.editor = None;
+                self.message = Some("Nothing to do: the system already matches.".into());
+            }
+            Ok(plan) => return Action::Apply(plan),
+            Err(err) => editor.fail(err),
+        }
+        Action::Continue
+    }
+
+    /// The selected setting, unless the About page or an error is shown.
+    fn selected_setting(&self) -> Option<&(SettingSpec, SettingState)> {
+        let Page::Module(index) = self.page() else {
+            return None;
+        };
+        let rows = self.modules[index].settings.as_ref().ok()?;
+        rows.get(self.settings_table.selected()?)
+    }
+
+    fn start_edit(&mut self, ctx: &Ctx) {
+        let (Page::Module(index), Some((spec, s))) = (self.page(), self.selected_setting()) else {
+            return;
+        };
+        let support = &self.modules[index].support;
+        let refusal = if *support != Support::Supported {
+            Some(format!("Cannot edit: {support}"))
+        } else {
+            ctx.backend().err().map(|e| format!("Cannot edit: {e}"))
+        };
+        if let Some(why) = refusal {
+            self.message = Some(Line::from(why).red());
+            return;
+        }
+        let shown = s.current.as_ref().or(s.persisted.as_ref());
+        self.editor = Some(Editor {
+            spec: *spec,
+            input: shown.map(Value::to_string).unwrap_or_default(),
+            untouched: true,
+            error: None,
+            focus: Control::Input,
+            areas: [Control::Input, Control::Save, Control::Cancel].map(|c| (c, Rect::default())),
+        });
+    }
+
+    /// Close the dialog after a save; keep it open to retry after a failure.
+    fn finish_edit(&mut self, result: Result<String, String>) {
+        match result {
+            Ok(done) => {
+                self.editor = None;
+                self.message = Some(Line::from(done).green());
+            }
+            Err(err) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.fail(err);
+                }
             }
         }
     }
@@ -225,26 +417,53 @@ impl App {
             .saturating_add_signed(delta.clamp(-1, 1) as i16);
     }
 
-    fn on_mouse(&mut self, mouse: MouseEvent) {
+    fn on_mouse(&mut self, mouse: MouseEvent, ctx: &Ctx, registry: &Registry) -> Action {
         let pos = Position::new(mouse.column, mouse.row);
+        // The dialog is modal: clicks outside its controls do nothing.
+        if let Some(editor) = &mut self.editor {
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                && let Some((control, _)) = editor.areas.into_iter().find(|(_, a)| a.contains(pos))
+            {
+                editor.focus = control;
+                match control {
+                    Control::Input => {}
+                    Control::Save => return self.save(ctx, registry),
+                    Control::Cancel => self.editor = None,
+                }
+            }
+            return Action::Continue;
+        }
         let pane = if self.modules_area.contains(pos) {
             Focus::Modules
         } else if self.settings_area.contains(pos) {
             Focus::Settings
         } else {
-            return;
+            return Action::Continue;
         };
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.focus = pane;
+                let previous = self.last_click.take();
                 if let Some(index) = self.row_at(pane, pos.y) {
                     self.select(pane, index);
+                    if pane == Focus::Settings {
+                        let now = Instant::now();
+                        if previous.is_some_and(|(at, row)| {
+                            row == index && now.duration_since(at) <= DOUBLE_CLICK
+                        }) {
+                            self.message = None;
+                            self.start_edit(ctx);
+                        } else {
+                            self.last_click = Some((now, index));
+                        }
+                    }
                 }
             }
             MouseEventKind::ScrollDown => self.scroll(pane, 1),
             MouseEventKind::ScrollUp => self.scroll(pane, -1),
             _ => {}
         }
+        Action::Continue
     }
 
     /// The list or table row drawn at screen row `y`, if any.
@@ -338,7 +557,9 @@ impl App {
                 )
                 .header(header)
                 .block(block)
-                .row_highlight_style(selection(self.focus == Focus::Settings));
+                .row_highlight_style(selection(
+                    self.focus == Focus::Settings && self.editor.is_none(),
+                ));
                 frame.render_stateful_widget(table, right, &mut self.settings_table);
             }
             Err(err) => frame.render_widget(
@@ -357,6 +578,91 @@ impl App {
             details,
         );
         self.draw_footer(frame, footer);
+
+        // Over the tables when it fits, so Details stays readable.
+        let over = if main.height >= DIALOG_HEIGHT {
+            main
+        } else {
+            frame.area()
+        };
+        self.draw_editor(frame, over);
+    }
+
+    fn draw_editor(&mut self, frame: &mut Frame, over: Rect) {
+        let Some((_, s)) = self.selected_setting() else {
+            return;
+        };
+        let mut values = vec![
+            format!("Current {}", show(&s.current)),
+            format!("Saved {}", show(&s.persisted)),
+            format!("Default {}", show(&s.default)),
+        ];
+        if let Some(r) = &s.recommended {
+            values.push(format!("Recommended {}", r.value));
+        }
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
+
+        let area = over.centered(
+            Constraint::Length(DIALOG_WIDTH),
+            Constraint::Length(DIALOG_HEIGHT),
+        );
+        let block = pane(&format!(" Change {} ", editor.spec.title), true);
+        let [values_area, _, input, hint, buttons] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(3),
+            Constraint::Fill(1),
+            Constraint::Length(1),
+        ])
+        .horizontal_margin(1)
+        .areas(block.inner(area));
+        let [_, save, _, cancel] = Layout::horizontal([
+            Constraint::Fill(1),
+            Constraint::Length(8),
+            Constraint::Length(2),
+            Constraint::Length(10),
+        ])
+        .areas(buttons);
+        editor.areas = [
+            (Control::Input, input),
+            (Control::Save, save),
+            (Control::Cancel, cancel),
+        ];
+
+        frame.render_widget(Clear, area);
+        frame.render_widget(block, area);
+        frame.render_widget(Line::from(values.join(" · ")).dim(), values_area);
+
+        let input_block = pane(" New value ", editor.focus == Control::Input);
+        let text_area = input_block.inner(input);
+        // Keep the end in view, with room for the cursor after it.
+        let text = Line::from(editor.input.as_str());
+        let width = text.width() as u16;
+        let hidden = (width + 1).saturating_sub(text_area.width);
+        frame.render_widget(
+            Paragraph::new(text).scroll((0, hidden)).block(input_block),
+            input,
+        );
+        if editor.focus == Control::Input && !text_area.is_empty() {
+            frame.set_cursor_position((text_area.x + width - hidden, text_area.y));
+        }
+
+        let hint_line = match &editor.error {
+            Some(err) => Line::from(err.clone()).red(),
+            None => Line::from(format!("Enter {}.", accepted(&editor.spec.kind))).dim(),
+        };
+        frame.render_widget(Paragraph::new(hint_line).wrap(Wrap { trim: true }), hint);
+        for (label, control, area) in [
+            ("[ Save ]", Control::Save, save),
+            ("[ Cancel ]", Control::Cancel, cancel),
+        ] {
+            frame.render_widget(
+                Line::from(label).style(selection(editor.focus == control)),
+                area,
+            );
+        }
     }
 
     fn draw_about(&mut self, frame: &mut Frame, area: Rect) {
@@ -433,24 +739,24 @@ impl App {
     }
 
     fn draw_footer(&self, frame: &mut Frame, footer: Rect) {
-        frame.render_widget(
+        let line = if self.editor.is_some() {
+            Line::from(" Enter save · Tab next field · Esc cancel").dim()
+        } else if let Some(message) = &self.message {
+            let mut line = message.clone();
+            line.spans.insert(0, " ".into());
+            line
+        } else {
             Line::from(format!(
-                " ↑↓/click select · Tab switch · q quit │ {} │ view only, use `tune set`",
+                " ↑↓/click select · Tab switch · Enter/double-click edit · q quit │ {}",
                 self.system
             ))
-            .dim(),
-            footer,
-        );
+            .dim()
+        };
+        frame.render_widget(line, footer);
     }
 
     fn detail_lines(&self) -> Vec<Line<'static>> {
-        let Page::Module(index) = self.page() else {
-            return Vec::new();
-        };
-        let Ok(rows) = &self.modules[index].settings else {
-            return Vec::new();
-        };
-        let Some((spec, s)) = self.settings_table.selected().and_then(|i| rows.get(i)) else {
+        let Some((spec, s)) = self.selected_setting() else {
             return Vec::new();
         };
         let mut lines = vec![
@@ -468,6 +774,41 @@ impl App {
             lines.push(Line::from(format!("Conflict: {conflict}")).yellow());
         }
         lines
+    }
+}
+
+impl Editor {
+    fn plan(&self, ctx: &Ctx, registry: &Registry) -> Result<Plan, String> {
+        let value = self.spec.kind.parse(&self.input)?;
+        let change = Change {
+            key: self.spec.key.to_owned(),
+            value,
+        };
+        State::load(ctx)
+            .and_then(|state| planner::plan(ctx, registry, &state, &[change]))
+            .map_err(|e| e.to_string())
+    }
+
+    /// Show why it was not saved, ready to correct the value.
+    fn fail(&mut self, error: String) {
+        self.error = Some(error);
+        self.focus = Control::Input;
+    }
+
+    fn move_focus(&mut self, delta: isize) {
+        let order = self.areas.map(|(control, _)| control);
+        let now = order.iter().position(|c| *c == self.focus).unwrap_or(0);
+        let next = (now as isize + delta).rem_euclid(order.len() as isize);
+        self.focus = order[next as usize];
+    }
+}
+
+/// What can be typed for a setting, to follow "Enter".
+fn accepted(kind: &Kind) -> String {
+    match kind {
+        Kind::Int { min, max } => format!("a whole number from {min} to {max}"),
+        Kind::Bool => "on or off".into(),
+        Kind::Choice { options } => format!("one of: {}", options.join(", ")),
     }
 }
 
@@ -606,5 +947,176 @@ mod tests {
         assert!(bottom.contains("Snapshots"), "{bottom}");
         assert!(bottom.contains("above (j/k or wheel)"), "{bottom}");
         assert!(!bottom.contains("more"), "{bottom}");
+    }
+
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    /// A writable copy of the fixture, with Swappiness selected.
+    fn editable() -> (tempfile::TempDir, Ctx, Registry, App) {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/fixtures/ubuntu-zram");
+        copy_dir(&fixture, dir.path());
+        let ctx = Ctx::new(dir.path()).unwrap();
+        let registry = Registry::builtin();
+        let mut app = App::new(&ctx, &registry).unwrap();
+        app.step(1);
+        app.on_key(KeyCode::Enter.into(), &ctx, &registry);
+        assert!(app.focus == Focus::Settings && app.editor.is_none());
+        (dir, ctx, registry, app)
+    }
+
+    fn type_text(app: &mut App, ctx: &Ctx, registry: &Registry, text: &str) {
+        for c in text.chars() {
+            app.on_key(KeyCode::Char(c).into(), ctx, registry);
+        }
+    }
+
+    #[test]
+    fn enter_edits_and_saves_a_value() {
+        let (_dir, ctx, registry, mut app) = editable();
+        app.on_key(KeyCode::Enter.into(), &ctx, &registry);
+        type_text(&mut app, &ctx, &registry, "150");
+        let editing = screen(&mut app, 110, 30);
+        assert!(editing.contains("│150 "), "{editing}");
+        assert!(editing.contains("from 0 to 200"), "{editing}");
+        assert!(editing.contains("[ Save ]  [ Cancel ]"), "{editing}");
+
+        let Action::Apply(plan) = app.on_key(KeyCode::Enter.into(), &ctx, &registry) else {
+            panic!("Enter should save");
+        };
+        app.finish_edit(apply::in_process(&ctx, &plan));
+        app.reload(&ctx, &registry).unwrap();
+
+        assert!(app.editor.is_none());
+        let (_, s) = app.selected_setting().unwrap();
+        assert_eq!(s.current, Some(Value::Int(150)));
+        assert_eq!(s.persisted, Some(Value::Int(150)));
+        assert!(s.managed);
+        let saved = screen(&mut app, 110, 30);
+        assert!(saved.contains("Saved memory.swappiness=150"), "{saved}");
+    }
+
+    #[test]
+    fn a_bad_value_keeps_the_dialog_open() {
+        let (_dir, ctx, registry, mut app) = editable();
+        app.on_key(KeyCode::Enter.into(), &ctx, &registry);
+        type_text(&mut app, &ctx, &registry, "201");
+        let action = app.on_key(KeyCode::Enter.into(), &ctx, &registry);
+        assert!(matches!(action, Action::Continue));
+        let text = screen(&mut app, 80, 24);
+        assert!(text.contains("201 is outside 0..=200"), "{text}");
+
+        // Fixing the input clears the error.
+        app.on_key(KeyCode::Backspace.into(), &ctx, &registry);
+        assert_eq!(app.editor.as_ref().unwrap().input, "20");
+        assert!(app.editor.as_ref().unwrap().error.is_none());
+    }
+
+    #[test]
+    fn escape_and_an_untouched_enter_save_nothing() {
+        let (_dir, ctx, registry, mut app) = editable();
+        app.on_key(KeyCode::Enter.into(), &ctx, &registry);
+        type_text(&mut app, &ctx, &registry, "q1");
+        assert_eq!(app.editor.as_ref().unwrap().input, "q1", "q must not quit");
+        let action = app.on_key(KeyCode::Esc.into(), &ctx, &registry);
+        assert!(matches!(action, Action::Continue) && app.editor.is_none());
+
+        app.on_key(KeyCode::Enter.into(), &ctx, &registry);
+        let action = app.on_key(KeyCode::Enter.into(), &ctx, &registry);
+        assert!(matches!(action, Action::Continue) && app.editor.is_none());
+        assert!(!ctx.exists("/etc/tunecraft/state.toml"));
+    }
+
+    fn click(app: &mut App, ctx: &Ctx, registry: &Registry, control: Control) -> Action {
+        screen(app, 80, 24); // Places the controls.
+        let areas = app.editor.as_ref().unwrap().areas;
+        let (_, area) = areas.into_iter().find(|(c, _)| *c == control).unwrap();
+        let mouse = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: area.x + 1,
+            row: area.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.on_mouse(mouse, ctx, registry)
+    }
+
+    #[test]
+    fn dialog_buttons_work_with_the_mouse() {
+        let (_dir, ctx, registry, mut app) = editable();
+        app.on_key(KeyCode::Enter.into(), &ctx, &registry);
+        type_text(&mut app, &ctx, &registry, "150");
+        let action = click(&mut app, &ctx, &registry, Control::Save);
+        assert!(
+            matches!(action, Action::Apply(plan) if plan.label() == "set memory.swappiness=150")
+        );
+
+        let action = click(&mut app, &ctx, &registry, Control::Cancel);
+        assert!(matches!(action, Action::Continue) && app.editor.is_none());
+    }
+
+    #[test]
+    fn dialog_buttons_work_with_the_keyboard() {
+        let (_dir, ctx, registry, mut app) = editable();
+        app.on_key(KeyCode::Enter.into(), &ctx, &registry);
+        type_text(&mut app, &ctx, &registry, "150");
+        app.on_key(KeyCode::Tab.into(), &ctx, &registry);
+        assert_eq!(app.editor.as_ref().unwrap().focus, Control::Save);
+        let action = app.on_key(KeyCode::Enter.into(), &ctx, &registry);
+        assert!(matches!(action, Action::Apply(_)));
+
+        app.on_key(KeyCode::Right.into(), &ctx, &registry);
+        assert_eq!(app.editor.as_ref().unwrap().focus, Control::Cancel);
+        app.on_key(KeyCode::Enter.into(), &ctx, &registry);
+        assert!(app.editor.is_none());
+    }
+
+    #[test]
+    fn dialog_survives_a_tiny_terminal() {
+        let (_dir, ctx, registry, mut app) = editable();
+        app.on_key(KeyCode::Enter.into(), &ctx, &registry);
+        for (width, height) in [(1, 1), (10, 4), (40, 10)] {
+            screen(&mut app, width, height);
+        }
+    }
+
+    #[test]
+    fn double_click_opens_the_dialog() {
+        let (_dir, ctx, registry, mut app) = editable();
+        screen(&mut app, 110, 30);
+        let area = app.settings_area;
+        let click_row = |app: &mut App, row: u16| {
+            let mouse = MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: area.x + 2,
+                row: area.y + 2 + row,
+                modifiers: KeyModifiers::NONE,
+            };
+            app.on_mouse(mouse, &ctx, &registry);
+        };
+
+        // Different rows, then the same row too slowly: only selects.
+        click_row(&mut app, 0);
+        click_row(&mut app, 1);
+        assert!(app.editor.is_none());
+        let (at, row) = app.last_click.unwrap();
+        app.last_click = Some((at.checked_sub(DOUBLE_CLICK * 2).unwrap(), row));
+        click_row(&mut app, 1);
+        assert!(app.editor.is_none());
+
+        click_row(&mut app, 1);
+        let editor = app.editor.as_ref().unwrap();
+        assert_eq!(editor.spec.key, "memory.vfs_cache_pressure");
     }
 }

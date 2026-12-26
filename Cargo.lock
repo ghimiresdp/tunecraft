@@ -1738,6 +1738,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "ratatui",
+ "rustix",
+ "signal-hook",
+ "tempfile",
  "tunecraft-core",
 ]
 
