@@ -12,10 +12,17 @@ For every setting it shows the **running** value, the value **saved** for the
 next boot (and which file sets it), the **default**, and a **recommendation**
 for this machine. It warns when another config file overrides it.
 
-> **Status:** early development. The memory module (swappiness, cache
-> pressure, dirty-page limits, swap read-ahead) works on systemd distros;
-> other init systems are detected and shown read-only. See the roadmap in
-> [ARCHITECTURE.md](ARCHITECTURE.md).
+> [!WARNING]
+>
+> **Tunecraft is in active development, and some features may be broken or
+> incomplete.** Commands, file formats and settings can still change between
+> releases. Preview changes with `--dry-run`, and try it on a test machine or VM
+> before using it on a system you depend on.
+
+What works today: the memory module (swappiness, cache pressure, dirty-page
+limits, swap read-ahead) on distros with systemd. Other init systems are
+detected and shown read-only. The roadmap in
+[ARCHITECTURE.md](ARCHITECTURE.md#roadmap) lists what comes next.
 
 ## Installation
 
