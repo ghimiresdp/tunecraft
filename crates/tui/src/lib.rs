@@ -999,6 +999,11 @@ mod tests {
         assert_eq!(bar(&mut app, Color::Cyan), ["zram (n/a)"]);
         assert!(screen(&mut app, 110, 30).contains("needs package"));
 
+        app.step(1);
+        assert_eq!(bar(&mut app, Color::Cyan), ["fstrim"]);
+        let fstrim = screen(&mut app, 110, 30);
+        assert!(fstrim.contains("Periodic TRIM"), "{fstrim}");
+
         app.step(1); // Wraps back to About.
         assert_eq!(bar(&mut app, Color::Cyan), ["About"]);
 
@@ -1065,6 +1070,30 @@ mod tests {
             panic!("the size should be planned");
         };
         assert_eq!(plan.changes[0].value.to_string(), "4G");
+    }
+
+    #[test]
+    fn edits_an_on_off_setting() {
+        let (_dir, ctx, registry, mut app) = editable();
+        app.focus = Focus::Modules;
+        app.step(2);
+        app.focus = Focus::Settings;
+        app.on_key(KeyCode::Enter.into(), &ctx, &registry);
+        // Whether it runs is not known here, so the dialog starts with the
+        // saved value.
+        assert_eq!(app.editor.as_ref().unwrap().input, "on");
+        let dialog = screen(&mut app, 110, 30);
+        assert!(dialog.contains("Change Periodic TRIM"), "{dialog}");
+        assert!(dialog.contains("Enter on or off."), "{dialog}");
+
+        type_text(&mut app, &ctx, &registry, "off");
+        let Action::Apply(plan) = app.on_key(KeyCode::Enter.into(), &ctx, &registry) else {
+            panic!("Enter should save");
+        };
+        // This is what `sudo tune set` gets, so it must be valid input.
+        app.finish_edit(apply::in_process(&ctx, &plan));
+        let saved = screen(&mut app, 110, 30);
+        assert!(saved.contains("Saved fstrim.enabled=off"), "{saved}");
     }
 
     fn copy_dir(from: &Path, to: &Path) {

@@ -1,5 +1,6 @@
 //! Tuning modules. Each one owns a group of settings under one key prefix.
 
+pub mod fstrim;
 pub mod memory;
 pub mod zram;
 
@@ -35,7 +36,11 @@ pub struct Registry {
 impl Registry {
     pub fn builtin() -> Self {
         Self {
-            modules: vec![Box::new(memory::Memory), Box::new(zram::Zram)],
+            modules: vec![
+                Box::new(memory::Memory),
+                Box::new(zram::Zram),
+                Box::new(fstrim::Fstrim),
+            ],
         }
     }
 
