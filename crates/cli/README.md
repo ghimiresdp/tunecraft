@@ -14,6 +14,7 @@ What works today, on distros with systemd:
 - **Memory:** swappiness, cache pressure, dirty-page limits, swap read-ahead.
 - **zram:** size, compression and swap priority, through
   [zram-generator](https://github.com/systemd/zram-generator).
+- **fstrim:** the weekly TRIM that keeps SSDs fast, on or off.
 
 Other init systems are detected and shown read-only.
 
