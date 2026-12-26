@@ -5,6 +5,7 @@
 mod apply;
 
 use std::io;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use ratatui::crossterm::event::{
@@ -31,6 +32,10 @@ use tunecraft_core::{
 /// Size of the edit dialog, borders included.
 const DIALOG_WIDTH: u16 = 62;
 const DIALOG_HEIGHT: u16 = 11;
+
+/// Longest time between the two clicks of a double-click. Terminals report
+/// only single clicks.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 struct ModuleView {
     title: &'static str,
@@ -94,6 +99,8 @@ struct App {
     about_scroll: u16,
     system: String,
     editor: Option<Editor>,
+    /// Time and settings row of the last click, to notice a double-click.
+    last_click: Option<(Instant, usize)>,
     /// Result of the last edit, shown in the footer until the next key press.
     message: Option<Line<'static>>,
 }
@@ -139,6 +146,7 @@ impl App {
                 platform.os.pretty_name, platform.init
             ),
             editor: None,
+            last_click: None,
             message: None,
         })
     }
@@ -435,8 +443,20 @@ impl App {
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.focus = pane;
+                let previous = self.last_click.take();
                 if let Some(index) = self.row_at(pane, pos.y) {
                     self.select(pane, index);
+                    if pane == Focus::Settings {
+                        let now = Instant::now();
+                        if previous.is_some_and(|(at, row)| {
+                            row == index && now.duration_since(at) <= DOUBLE_CLICK
+                        }) {
+                            self.message = None;
+                            self.start_edit(ctx);
+                        } else {
+                            self.last_click = Some((now, index));
+                        }
+                    }
                 }
             }
             MouseEventKind::ScrollDown => self.scroll(pane, 1),
@@ -727,7 +747,7 @@ impl App {
             line
         } else {
             Line::from(format!(
-                " ↑↓/click select · Tab switch · Enter edit · q quit │ {}",
+                " ↑↓/click select · Tab switch · Enter/double-click edit · q quit │ {}",
                 self.system
             ))
             .dim()
@@ -1069,5 +1089,34 @@ mod tests {
         for (width, height) in [(1, 1), (10, 4), (40, 10)] {
             screen(&mut app, width, height);
         }
+    }
+
+    #[test]
+    fn double_click_opens_the_dialog() {
+        let (_dir, ctx, registry, mut app) = editable();
+        screen(&mut app, 110, 30);
+        let area = app.settings_area;
+        let click_row = |app: &mut App, row: u16| {
+            let mouse = MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: area.x + 2,
+                row: area.y + 2 + row,
+                modifiers: KeyModifiers::NONE,
+            };
+            app.on_mouse(mouse, &ctx, &registry);
+        };
+
+        // Different rows, then the same row too slowly: only selects.
+        click_row(&mut app, 0);
+        click_row(&mut app, 1);
+        assert!(app.editor.is_none());
+        let (at, row) = app.last_click.unwrap();
+        app.last_click = Some((at.checked_sub(DOUBLE_CLICK * 2).unwrap(), row));
+        click_row(&mut app, 1);
+        assert!(app.editor.is_none());
+
+        click_row(&mut app, 1);
+        let editor = app.editor.as_ref().unwrap();
+        assert_eq!(editor.spec.key, "memory.vfs_cache_pressure");
     }
 }

@@ -33,10 +33,10 @@ sudo tune revert                       # undo the last change
 tune info                              # system, zram, version (alias: about)
 ```
 
-In the TUI, press Enter on a setting to open a dialog, type a new value, and
-save with Enter or the Save button; Esc or Cancel closes it. Tab and the mouse
-work too. Saving works like `tune set`: it applies now, is kept across reboots,
-and takes a snapshot first. If you are not root, `sudo` asks for your password.
+In the TUI, press Enter on a setting or double-click it to open a dialog, type a
+new value, and save with Enter or the Save button; Esc or Cancel closes it.
+Saving works like `tune set`: it applies now, is kept across reboots, and takes
+a snapshot first. If you are not root, `sudo` asks for your password.
 
 Every command takes `--json`. Diffs are coloured on a terminal; `--color
 always|never` overrides that, and `NO_COLOR` turns it off. `--root <dir>` runs
