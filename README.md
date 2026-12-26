@@ -3,6 +3,8 @@
 Tune your Linux system from one place: zram, sysctl, I/O, CPU and more.
 Preview every change as a diff, apply it safely, revert in one step.
 
+![The Tunecraft TUI: memory settings with their current, saved, default and recommended values](docs/images/main.png)
+
 Tunecraft has a CLI for scripts and servers and a TUI for interactive use. A
 GUI can come later on the same core.
 
@@ -38,6 +40,8 @@ new value, and save with Enter or the Save button; Esc or Cancel closes it.
 Saving works like `tune set`: it applies now, is kept across reboots, and takes
 a snapshot first. If you are not root, `sudo` asks for your password.
 
+![The dialog that changes a setting, with Save and Cancel buttons](docs/images/edit-dialog.png)
+
 Every command takes `--json`. Diffs and the TUI are coloured on a terminal;
 `--color always|never` overrides that, and `NO_COLOR` turns it off. `--root <dir>` runs
 against a copy of a system (for example a test fixture) instead of `/`; it needs
@@ -48,6 +52,10 @@ no root and only prints the commands it would run.
 The TUI has its own copper theme by default. To change it, press
 `t` or click the theme button at the top right: moving through the list previews
 each theme, and saving keeps it. `tune --theme <name>` uses one just once.
+
+![The theme picker previewing the quartz theme](docs/images/theme-picker.png)
+
+![Eight of the themes side by side](docs/images/themes.png)
 
 | Theme              | Look                                           |
 | ------------------ | ---------------------------------------------- |
