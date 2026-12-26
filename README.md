@@ -45,8 +45,9 @@ no root and only prints the commands it would run.
 
 ### Themes
 
-The TUI has its own copper theme by default. To change it, use
-`tune --theme <name>`:
+The TUI has its own copper theme by default. To change it, press
+`t` or click the theme button at the top right: moving through the list previews
+each theme, and saving keeps it. `tune --theme <name>` uses one just once.
 
 | Theme              | Look                                           |
 | ------------------ | ---------------------------------------------- |
@@ -60,8 +61,8 @@ The TUI has its own copper theme by default. To change it, use
 | `terminal`         | Your terminal's own colours                    |
 | `mono`             | No colours; also used when `NO_COLOR` is set   |
 
-To keep a theme, or change some of its colours, create
-`~/.config/tunecraft/config.toml`:
+The choice is saved in `~/.config/tunecraft/config.toml`, where you can also
+change some of the colours:
 
 ```toml
 theme = "basalt"

@@ -3,9 +3,12 @@
 //! through sudo when needed (see "TUI apply" in ARCHITECTURE.md).
 
 mod apply;
+mod dialog;
+mod picker;
 mod theme;
 
 use std::io;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -30,6 +33,8 @@ use tunecraft_core::{
     state::State,
 };
 
+use dialog::{Control, Controls};
+use picker::{Outcome, Picker};
 pub use theme::Theme;
 
 /// Size of the edit dialog, borders included.
@@ -60,14 +65,6 @@ enum Page {
     Module(usize),
 }
 
-/// The part of the edit dialog that gets the keys, in Tab order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Control {
-    Input,
-    Save,
-    Cancel,
-}
-
 /// The dialog that changes the selected setting.
 struct Editor {
     spec: SettingSpec,
@@ -77,9 +74,7 @@ struct Editor {
     untouched: bool,
     /// Why the last attempt did not save.
     error: Option<String>,
-    focus: Control,
-    /// Where the controls were drawn last, for mouse clicks.
-    areas: [(Control, Rect); 3],
+    controls: Controls,
 }
 
 /// What the event loop has to do after a key press or click.
@@ -91,6 +86,8 @@ enum Action {
 
 struct App {
     theme: Theme,
+    /// The user's config file, where a picked theme is saved.
+    config: Option<PathBuf>,
     about: About,
     modules: Vec<ModuleView>,
     focus: Focus,
@@ -99,10 +96,12 @@ struct App {
     /// Where the panes were drawn last, to map mouse positions to rows.
     modules_area: Rect,
     settings_area: Rect,
+    theme_button: Rect,
     /// First line of the About page in view, when it is taller than its pane.
     about_scroll: u16,
     system: String,
     editor: Option<Editor>,
+    picker: Option<Picker>,
     /// Time and settings row of the last click, to notice a double-click.
     last_click: Option<(Instant, usize)>,
     /// Result of the last edit, shown in the footer until the next key press.
@@ -138,6 +137,7 @@ impl App {
         let backend = ctx.backend().map(|b| b.name()).unwrap_or("read-only");
         Ok(App {
             theme,
+            config: None,
             about: About::gather(ctx),
             modules: load_modules(ctx, registry)?,
             focus: Focus::Modules,
@@ -145,15 +145,26 @@ impl App {
             settings_table: TableState::default().with_selected(Some(0)),
             modules_area: Rect::default(),
             settings_area: Rect::default(),
+            theme_button: Rect::default(),
             about_scroll: 0,
             system: format!(
                 "{} · {} · backend: {backend}",
                 platform.os.pretty_name, platform.init
             ),
             editor: None,
+            picker: None,
             last_click: None,
             message: None,
         })
+    }
+
+    fn set_theme(&mut self, theme: Theme) {
+        self.theme = theme;
+        if theme.has_colors() {
+            // crossterm drops colours itself when NO_COLOR is set, even if a
+            // theme was asked for. Here that has already been decided.
+            force_color_output(true);
+        }
     }
 
     /// Read the system again after a change, keeping the selection.
@@ -166,11 +177,8 @@ impl App {
 
 pub fn run(ctx: &Ctx, registry: &Registry, theme: Theme) -> Result<()> {
     let mut app = App::new(ctx, registry, theme)?;
-    if theme.has_colors() {
-        // crossterm drops colours itself when NO_COLOR is set, even if a
-        // theme was asked for. `Theme::choose` has already decided.
-        force_color_output(true);
-    }
+    app.config = theme::config_path();
+    app.set_theme(theme);
     let mut terminal = ratatui::init();
     // ratatui's panic hook restores the screen but not mouse capture; without
     // this, a panic would leave the shell printing escape codes on every move.
@@ -221,6 +229,11 @@ impl App {
 
     fn on_key(&mut self, key: KeyEvent, ctx: &Ctx, registry: &Registry) -> Action {
         self.message = None;
+        if let Some(picker) = &mut self.picker {
+            let outcome = picker.on_key(key);
+            self.after_picker(outcome);
+            return Action::Continue;
+        }
         if self.editor.is_some() {
             return self.on_editor_key(key, ctx, registry);
         }
@@ -237,6 +250,7 @@ impl App {
                     Focus::Settings => Focus::Modules,
                 }
             }
+            KeyCode::Char('t') => self.pick_theme(),
             KeyCode::Down | KeyCode::Char('j') => self.step(1),
             KeyCode::Up | KeyCode::Char('k') => self.step(-1),
             KeyCode::Enter => match self.focus {
@@ -248,16 +262,43 @@ impl App {
         Action::Continue
     }
 
+    fn pick_theme(&mut self) {
+        self.last_click = None;
+        match Picker::open(self.theme, self.config.clone()) {
+            Ok(picker) => self.picker = Some(picker),
+            Err(why) => self.message = Some(Line::from(why).style(self.theme.error())),
+        }
+    }
+
+    fn after_picker(&mut self, outcome: Outcome) {
+        match outcome {
+            Outcome::Open => {
+                if let Some(picker) = &self.picker {
+                    self.set_theme(picker.theme);
+                }
+            }
+            Outcome::Closed(theme, message) => {
+                self.picker = None;
+                self.set_theme(theme);
+                self.message = message.map(|m| Line::from(m).style(theme.success()));
+            }
+        }
+    }
+
     fn on_editor_key(&mut self, key: KeyEvent, ctx: &Ctx, registry: &Registry) -> Action {
         let Some(editor) = &mut self.editor else {
             return Action::Continue;
         };
-        match (key.code, editor.focus) {
+        match (key.code, editor.controls.focus) {
             (KeyCode::Esc, _) => self.editor = None,
-            (KeyCode::Tab | KeyCode::Down, _) => editor.move_focus(1),
-            (KeyCode::BackTab | KeyCode::Up, _) => editor.move_focus(-1),
-            (KeyCode::Left | KeyCode::Right, Control::Save) => editor.focus = Control::Cancel,
-            (KeyCode::Left | KeyCode::Right, Control::Cancel) => editor.focus = Control::Save,
+            (KeyCode::Tab | KeyCode::Down, _) => editor.controls.move_focus(1),
+            (KeyCode::BackTab | KeyCode::Up, _) => editor.controls.move_focus(-1),
+            (KeyCode::Left | KeyCode::Right, Control::Save) => {
+                editor.controls.focus = Control::Cancel
+            }
+            (KeyCode::Left | KeyCode::Right, Control::Cancel) => {
+                editor.controls.focus = Control::Save
+            }
             (KeyCode::Enter, Control::Input) if editor.untouched => self.editor = None,
             (KeyCode::Enter, Control::Input)
             | (KeyCode::Enter | KeyCode::Char(' '), Control::Save) => {
@@ -331,8 +372,7 @@ impl App {
             input: shown.map(Value::to_string).unwrap_or_default(),
             untouched: true,
             error: None,
-            focus: Control::Input,
-            areas: [Control::Input, Control::Save, Control::Cancel].map(|c| (c, Rect::default())),
+            controls: Controls::new(),
         });
     }
 
@@ -429,17 +469,29 @@ impl App {
 
     fn on_mouse(&mut self, mouse: MouseEvent, ctx: &Ctx, registry: &Registry) -> Action {
         let pos = Position::new(mouse.column, mouse.row);
-        // The dialog is modal: clicks outside its controls do nothing.
+        // Dialogs are modal: clicks outside their controls do nothing.
+        if let Some(picker) = &mut self.picker {
+            let outcome = picker.on_mouse(mouse);
+            self.after_picker(outcome);
+            return Action::Continue;
+        }
         if let Some(editor) = &mut self.editor {
             if mouse.kind == MouseEventKind::Down(MouseButton::Left)
-                && let Some((control, _)) = editor.areas.into_iter().find(|(_, a)| a.contains(pos))
+                && let Some(control) = editor.controls.at(pos)
             {
-                editor.focus = control;
+                editor.controls.focus = control;
                 match control {
                     Control::Input => {}
                     Control::Save => return self.save(ctx, registry),
                     Control::Cancel => self.editor = None,
                 }
+            }
+            return Action::Continue;
+        }
+        if self.theme_button.contains(pos) {
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                self.message = None;
+                self.pick_theme();
             }
             return Action::Continue;
         }
@@ -495,6 +547,36 @@ impl App {
     fn draw(&mut self, frame: &mut Frame) {
         let theme = self.theme;
         frame.render_widget(Block::new().style(theme.base()), frame.area());
+        let [header, page] =
+            Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(frame.area());
+        self.draw_header(frame, header);
+        self.draw_page(frame, page);
+        if let Some(picker) = &mut self.picker {
+            picker.draw(frame);
+        }
+    }
+
+    fn draw_header(&mut self, frame: &mut Frame, area: Rect) {
+        let button = Line::from(format!("[ Theme: {} ]", self.theme.name))
+            .style(self.theme.selection(false));
+        let [title, button_area, _] = Layout::horizontal([
+            Constraint::Fill(1),
+            Constraint::Length(button.width() as u16),
+            Constraint::Length(1),
+        ])
+        .spacing(1)
+        .areas(area);
+        self.theme_button = button_area;
+        let text = Line::from(vec![
+            Span::styled(" Tunecraft", self.theme.heading()),
+            Span::styled(format!("  {}", self.system), self.theme.muted()),
+        ]);
+        frame.render_widget(text, title);
+        frame.render_widget(button, button_area);
+    }
+
+    fn draw_page(&mut self, frame: &mut Frame, area: Rect) {
+        let theme = self.theme;
         // The About page has no Details pane, so it gets the full height.
         let details_height = match self.page() {
             Page::About => 0,
@@ -505,7 +587,7 @@ impl App {
             Constraint::Length(details_height),
             Constraint::Length(1),
         ])
-        .areas(frame.area());
+        .areas(area);
         let [left, right] =
             Layout::horizontal([Constraint::Length(24), Constraint::Min(40)]).areas(main);
         self.modules_area = left;
@@ -637,19 +719,6 @@ impl App {
         ])
         .horizontal_margin(1)
         .areas(block.inner(area));
-        let [_, save, _, cancel] = Layout::horizontal([
-            Constraint::Fill(1),
-            Constraint::Length(8),
-            Constraint::Length(2),
-            Constraint::Length(10),
-        ])
-        .areas(buttons);
-        editor.areas = [
-            (Control::Input, input),
-            (Control::Save, save),
-            (Control::Cancel, cancel),
-        ];
-
         frame.render_widget(Clear, area);
         frame.render_widget(block, area);
         frame.render_widget(
@@ -657,7 +726,7 @@ impl App {
             values_area,
         );
 
-        let input_block = theme.pane(" New value ", editor.focus == Control::Input);
+        let input_block = theme.pane(" New value ", editor.controls.focus == Control::Input);
         let text_area = input_block.inner(input);
         // Keep the end in view, with room for the cursor after it.
         let text = Line::from(editor.input.as_str());
@@ -667,7 +736,7 @@ impl App {
             Paragraph::new(text).scroll((0, hidden)).block(input_block),
             input,
         );
-        if editor.focus == Control::Input && !text_area.is_empty() {
+        if editor.controls.focus == Control::Input && !text_area.is_empty() {
             frame.set_cursor_position((text_area.x + width - hidden, text_area.y));
         }
 
@@ -678,15 +747,7 @@ impl App {
             }
         };
         frame.render_widget(Paragraph::new(hint_line).wrap(Wrap { trim: true }), hint);
-        for (label, control, area) in [
-            ("[ Save ]", Control::Save, save),
-            ("[ Cancel ]", Control::Cancel, cancel),
-        ] {
-            frame.render_widget(
-                Line::from(label).style(theme.selection(editor.focus == control)),
-                area,
-            );
-        }
+        editor.controls.draw_buttons(frame, &theme, input, buttons);
     }
 
     fn draw_about(&mut self, frame: &mut Frame, area: Rect) {
@@ -769,18 +830,17 @@ impl App {
     }
 
     fn draw_footer(&self, frame: &mut Frame, footer: Rect) {
-        let line = if self.editor.is_some() {
+        let line = if self.picker.is_some() {
+            Line::from(" ↑↓/click preview · Enter save · Esc cancel").style(self.theme.muted())
+        } else if self.editor.is_some() {
             Line::from(" Enter save · Tab next field · Esc cancel").style(self.theme.muted())
         } else if let Some(message) = &self.message {
             let mut line = message.clone();
             line.spans.insert(0, " ".into());
             line
         } else {
-            Line::from(format!(
-                " ↑↓/click select · Tab switch · Enter/double-click edit · q quit │ {}",
-                self.system
-            ))
-            .style(self.theme.muted())
+            Line::from(" ↑↓/click select · Tab switch · Enter/double-click edit · t theme · q quit")
+                .style(self.theme.muted())
         };
         frame.render_widget(line, footer);
     }
@@ -825,14 +885,7 @@ impl Editor {
     /// Show why it was not saved, ready to correct the value.
     fn fail(&mut self, error: String) {
         self.error = Some(error);
-        self.focus = Control::Input;
-    }
-
-    fn move_focus(&mut self, delta: isize) {
-        let order = self.areas.map(|(control, _)| control);
-        let now = order.iter().position(|c| *c == self.focus).unwrap_or(0);
-        let next = (now as isize + delta).rem_euclid(order.len() as isize);
-        self.focus = order[next as usize];
+        self.controls.focus = Control::Input;
     }
 }
 
@@ -946,7 +999,7 @@ mod tests {
 
     #[test]
     fn about_fits_a_short_wide_terminal() {
-        let about = screen(&mut app(), 200, 17);
+        let about = screen(&mut app(), 200, 18);
         assert!(about.contains("zram provider"), "{about}");
         assert!(about.contains("Snapshots"), "{about}");
         assert!(!about.contains("more ("), "nothing is hidden: {about}");
@@ -1062,15 +1115,17 @@ mod tests {
 
     fn click(app: &mut App, ctx: &Ctx, registry: &Registry, control: Control) -> Action {
         screen(app, 80, 24); // Places the controls.
-        let areas = app.editor.as_ref().unwrap().areas;
-        let (_, area) = areas.into_iter().find(|(c, _)| *c == control).unwrap();
-        let mouse = MouseEvent {
+        let area = app.editor.as_ref().unwrap().controls.area(control);
+        app.on_mouse(left_click(area.x + 1, area.y), ctx, registry)
+    }
+
+    fn left_click(column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
-            column: area.x + 1,
-            row: area.y,
+            column,
+            row,
             modifiers: KeyModifiers::NONE,
-        };
-        app.on_mouse(mouse, ctx, registry)
+        }
     }
 
     #[test]
@@ -1093,12 +1148,12 @@ mod tests {
         app.on_key(KeyCode::Enter.into(), &ctx, &registry);
         type_text(&mut app, &ctx, &registry, "150");
         app.on_key(KeyCode::Tab.into(), &ctx, &registry);
-        assert_eq!(app.editor.as_ref().unwrap().focus, Control::Save);
+        assert_eq!(app.editor.as_ref().unwrap().controls.focus, Control::Save);
         let action = app.on_key(KeyCode::Enter.into(), &ctx, &registry);
         assert!(matches!(action, Action::Apply(_)));
 
         app.on_key(KeyCode::Right.into(), &ctx, &registry);
-        assert_eq!(app.editor.as_ref().unwrap().focus, Control::Cancel);
+        assert_eq!(app.editor.as_ref().unwrap().controls.focus, Control::Cancel);
         app.on_key(KeyCode::Enter.into(), &ctx, &registry);
         assert!(app.editor.is_none());
     }
@@ -1149,12 +1204,58 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(110, 30)).unwrap();
             terminal.draw(|frame| app.draw(frame)).unwrap();
             let buffer = terminal.backend().buffer();
-            // About is selected on row 1 and Memory is not on row 2.
-            assert_ne!(buffer[(2, 1)].style(), buffer[(2, 2)].style(), "{name}");
+            // About is selected on row 2 and Memory is not on row 3.
+            assert_ne!(buffer[(2, 2)].style(), buffer[(2, 3)].style(), "{name}");
             // The theme's background covers every pane, to the last corner.
             let corner = buffer[(109, 29)].bg;
-            assert_eq!(buffer[(2, 2)].bg, corner, "{name}");
+            assert_eq!(buffer[(2, 3)].bg, corner, "{name}");
             assert_eq!(buffer[(60, 20)].bg, corner, "{name}");
         }
+    }
+
+    #[test]
+    fn picking_a_theme_previews_and_saves_it() {
+        let (dir, ctx, registry, mut app) = editable();
+        let path = dir.path().join("home/config.toml");
+        app.config = Some(path.clone());
+
+        // The header button opens the picker on the current theme.
+        let text = screen(&mut app, 80, 24);
+        assert!(text.contains("[ Theme: terminal ]"), "{text}");
+        let button = app.theme_button;
+        app.on_mouse(left_click(button.x, button.y), &ctx, &registry);
+
+        // Moving previews; Esc goes back and saves nothing.
+        app.on_key(KeyCode::Down.into(), &ctx, &registry);
+        assert_eq!(app.theme.name, "mono");
+        app.on_key(KeyCode::Esc.into(), &ctx, &registry);
+        assert!(app.picker.is_none() && !path.exists());
+        assert_eq!(app.theme.name, "terminal");
+
+        // The t key, a click on the third theme, and the Save button.
+        app.on_key(KeyCode::Char('t').into(), &ctx, &registry);
+        screen(&mut app, 80, 24);
+        let area = |app: &App, c| app.picker.as_ref().unwrap().area(c);
+        let list = area(&app, Control::Input);
+        app.on_mouse(left_click(list.x, list.y + 2), &ctx, &registry);
+        assert_eq!(app.theme.name, "quartz");
+        assert!(app.picker.is_some());
+        let save = area(&app, Control::Save);
+        app.on_mouse(left_click(save.x, save.y), &ctx, &registry);
+        assert!(app.picker.is_none());
+        assert_eq!(app.theme.name, "quartz");
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(saved, "theme = \"quartz\"\n");
+    }
+
+    #[test]
+    fn a_broken_config_is_not_overwritten() {
+        let (dir, ctx, registry, mut app) = editable();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "theme = ").unwrap();
+        app.config = Some(path.clone());
+        app.on_key(KeyCode::Char('t').into(), &ctx, &registry);
+        assert!(app.picker.is_none() && app.message.is_some());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "theme = ");
     }
 }

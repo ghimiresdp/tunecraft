@@ -199,14 +199,14 @@ struct ConfigFile {
 }
 
 /// The checked choices of the config file.
-struct Config {
+pub struct Config {
     base: Theme,
     colors: Vec<(String, Color)>,
 }
 
 impl Config {
     /// The defaults if there is no config file.
-    fn load(path: &Path) -> Result<Self> {
+    pub fn load(path: &Path) -> Result<Self> {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
@@ -238,7 +238,7 @@ impl Config {
     }
 
     /// A built-in theme as it looks with this config's own colours.
-    fn theme(&self, name: &str) -> Theme {
+    pub fn theme(&self, name: &str) -> Theme {
         let base = Theme::builtin(name).unwrap_or(self.base);
         self.apply(base).for_terminal()
     }
@@ -251,6 +251,29 @@ impl Config {
         }
         theme
     }
+}
+
+/// Set the theme in the config file, keeping its comments and other settings.
+pub fn save(path: &Path, name: &str) -> Result<()> {
+    let update = || -> Result<()> {
+        let text = match std::fs::read_to_string(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+            text => text?,
+        };
+        let mut doc: toml_edit::DocumentMut = text.parse()?;
+        let mut value = toml_edit::Value::from(name);
+        if let Some(old) = doc.get("theme").and_then(|item| item.as_value()) {
+            *value.decor_mut() = old.decor().clone(); // A comment on the line.
+        }
+        doc["theme"] = toml_edit::Item::Value(value);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        // In place, so a file linked from a dotfiles folder stays a link.
+        std::fs::write(path, doc.to_string())?;
+        Ok(())
+    };
+    update().with_context(|| path.display().to_string())
 }
 
 impl Theme {
@@ -401,7 +424,7 @@ fn emphasis(color: Color) -> Style {
 }
 
 /// `$XDG_CONFIG_HOME/tunecraft/config.toml`, by default under `~/.config`.
-fn config_path() -> Option<PathBuf> {
+pub fn config_path() -> Option<PathBuf> {
     let absolute = |name| {
         std::env::var_os(name)
             .map(PathBuf::from)
@@ -516,5 +539,29 @@ mod tests {
         assert_eq!(to_256(hex(0x5fafd7)), Color::Indexed(74));
         assert_eq!(to_256(hex(0x121212)), Color::Indexed(233));
         assert_eq!(to_256(Color::Cyan), Color::Cyan);
+    }
+
+    #[test]
+    fn saving_keeps_the_rest_of_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tunecraft/config.toml");
+        save(&path, "nord").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "theme = \"nord\"\n"
+        );
+
+        let text = "# mine\ntheme = \"nord\" # cold\n\n[colors]\naccent = \"red\" # warm\n";
+        std::fs::write(&path, text).unwrap();
+        save(&path, "quartz").unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(saved, text.replace("nord", "quartz"));
+
+        // A file with only colours gets the theme before them.
+        std::fs::write(&path, "[colors]\naccent = \"red\"\n").unwrap();
+        save(&path, "basalt").unwrap();
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.base.name, "basalt");
+        assert_eq!(config.theme("basalt").accent, Color::Red);
     }
 }
