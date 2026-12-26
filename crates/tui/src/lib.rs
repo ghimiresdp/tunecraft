@@ -57,34 +57,36 @@ struct App {
     system: String,
 }
 
+fn load_modules(ctx: &Ctx, registry: &Registry) -> Result<Vec<ModuleView>> {
+    let state = State::load(ctx)?;
+    Ok(registry
+        .modules()
+        .map(|module| ModuleView {
+            title: module.title(),
+            support: module.detect(ctx),
+            settings: module
+                .read(ctx, &state)
+                .map(|states| {
+                    states
+                        .into_iter()
+                        .filter_map(|s| {
+                            let spec = module.specs().iter().find(|spec| spec.key == s.key)?;
+                            Some((*spec, s))
+                        })
+                        .collect()
+                })
+                .map_err(|e| e.to_string()),
+        })
+        .collect())
+}
+
 impl App {
     fn new(ctx: &Ctx, registry: &Registry) -> Result<Self> {
-        let state = State::load(ctx)?;
-        let modules = registry
-            .modules()
-            .map(|module| ModuleView {
-                title: module.title(),
-                support: module.detect(ctx),
-                settings: module
-                    .read(ctx, &state)
-                    .map(|states| {
-                        states
-                            .into_iter()
-                            .filter_map(|s| {
-                                let spec = module.specs().iter().find(|spec| spec.key == s.key)?;
-                                Some((*spec, s))
-                            })
-                            .collect()
-                    })
-                    .map_err(|e| e.to_string()),
-            })
-            .collect();
-
         let platform = ctx.platform();
         let backend = ctx.backend().map(|b| b.name()).unwrap_or("read-only");
         Ok(App {
             about: About::gather(ctx),
-            modules,
+            modules: load_modules(ctx, registry)?,
             focus: Focus::Modules,
             module_list: ListState::default().with_selected(Some(0)),
             settings_table: TableState::default().with_selected(Some(0)),
