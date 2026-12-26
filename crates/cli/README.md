@@ -9,9 +9,13 @@ Preview every change as a diff, apply it safely, revert in one step.
 > broken or incomplete. Preview changes with `--dry-run`, and try it on a test
 > machine or VM before using it on a system you depend on.
 
-What works today: the memory module (swappiness, cache pressure, dirty-page
-limits, swap read-ahead) on distros with systemd. Other init systems are
-detected and shown read-only.
+What works today, on distros with systemd:
+
+- **Memory:** swappiness, cache pressure, dirty-page limits, swap read-ahead.
+- **zram:** size, compression and swap priority, through
+  [zram-generator](https://github.com/systemd/zram-generator).
+
+Other init systems are detected and shown read-only.
 
 ## Install
 
