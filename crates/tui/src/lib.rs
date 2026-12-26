@@ -1,6 +1,6 @@
 //! Terminal UI: a browser of every module and setting, opened on an About
-//! page. Enter edits the selected setting in place and saves it, through sudo
-//! when needed (see "TUI apply" in ARCHITECTURE.md).
+//! page. Enter opens a dialog to change the selected setting, which saves
+//! through sudo when needed (see "TUI apply" in ARCHITECTURE.md).
 
 mod apply;
 
@@ -15,7 +15,9 @@ use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style, Stylize};
 use ratatui::text::Line;
-use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{
+    Block, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap,
+};
 use ratatui::{DefaultTerminal, Frame};
 use tunecraft_core::{
     about::{About, Section},
@@ -26,9 +28,9 @@ use tunecraft_core::{
     state::State,
 };
 
-/// Position and width of the Current column, where values are edited.
-const CURRENT_COLUMN: usize = 1;
-const CURRENT_WIDTH: u16 = 8;
+/// Size of the edit dialog, borders included.
+const DIALOG_WIDTH: u16 = 62;
+const DIALOG_HEIGHT: u16 = 11;
 
 struct ModuleView {
     title: &'static str,
@@ -50,18 +52,29 @@ enum Page {
     Module(usize),
 }
 
-/// The value being typed into the Current cell of the selected setting.
+/// The part of the edit dialog that gets the keys, in Tab order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Control {
+    Input,
+    Save,
+    Cancel,
+}
+
+/// The dialog that changes the selected setting.
 struct Editor {
     spec: SettingSpec,
     input: String,
-    /// Still the value the editor opened with: typing replaces it, and Enter
-    /// closes the editor without saving.
+    /// Still the value the dialog opened with: typing replaces it, and Enter
+    /// in the text box closes the dialog without saving.
     untouched: bool,
-    /// Why the last Enter did not save.
+    /// Why the last attempt did not save.
     error: Option<String>,
+    focus: Control,
+    /// Where the controls were drawn last, for mouse clicks.
+    areas: [(Control, Rect); 3],
 }
 
-/// What the event loop has to do after a key press.
+/// What the event loop has to do after a key press or click.
 enum Action {
     Continue,
     Quit,
@@ -165,15 +178,14 @@ impl App {
     ) -> Result<()> {
         loop {
             terminal.draw(|frame| self.draw(frame))?;
-            let key = match event::read()? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => key,
-                Event::Mouse(mouse) => {
-                    self.on_mouse(mouse);
-                    continue;
+            let action = match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    self.on_key(key, ctx, registry)
                 }
+                Event::Mouse(mouse) => self.on_mouse(mouse, ctx, registry),
                 _ => continue,
             };
-            match self.on_key(key, ctx, registry) {
+            match action {
                 Action::Continue => {}
                 Action::Quit => return Ok(()),
                 Action::Apply(plan) => {
@@ -222,23 +234,24 @@ impl App {
         let Some(editor) = &mut self.editor else {
             return Action::Continue;
         };
-        match key.code {
-            KeyCode::Esc => self.close_editor(),
-            KeyCode::Enter if editor.untouched => self.close_editor(),
-            KeyCode::Enter => match editor.plan(ctx, registry) {
-                Ok(plan) if plan.is_empty() => {
-                    self.close_editor();
-                    self.message = Some("Nothing to do: the system already matches.".into());
-                }
-                Ok(plan) => return Action::Apply(plan),
-                Err(err) => editor.error = Some(err),
-            },
-            KeyCode::Backspace => {
+        match (key.code, editor.focus) {
+            (KeyCode::Esc, _) => self.editor = None,
+            (KeyCode::Tab | KeyCode::Down, _) => editor.move_focus(1),
+            (KeyCode::BackTab | KeyCode::Up, _) => editor.move_focus(-1),
+            (KeyCode::Left | KeyCode::Right, Control::Save) => editor.focus = Control::Cancel,
+            (KeyCode::Left | KeyCode::Right, Control::Cancel) => editor.focus = Control::Save,
+            (KeyCode::Enter, Control::Input) if editor.untouched => self.editor = None,
+            (KeyCode::Enter, Control::Input)
+            | (KeyCode::Enter | KeyCode::Char(' '), Control::Save) => {
+                return self.save(ctx, registry);
+            }
+            (KeyCode::Enter | KeyCode::Char(' '), Control::Cancel) => self.editor = None,
+            (KeyCode::Backspace, Control::Input) => {
                 editor.input.pop();
                 editor.untouched = false;
                 editor.error = None;
             }
-            KeyCode::Char(c)
+            (KeyCode::Char(c), Control::Input)
                 if !key
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
@@ -251,6 +264,22 @@ impl App {
                 editor.error = None;
             }
             _ => {}
+        }
+        Action::Continue
+    }
+
+    /// Check the value in the dialog and plan the change.
+    fn save(&mut self, ctx: &Ctx, registry: &Registry) -> Action {
+        let Some(editor) = &mut self.editor else {
+            return Action::Continue;
+        };
+        match editor.plan(ctx, registry) {
+            Ok(plan) if plan.is_empty() => {
+                self.editor = None;
+                self.message = Some("Nothing to do: the system already matches.".into());
+            }
+            Ok(plan) => return Action::Apply(plan),
+            Err(err) => editor.fail(err),
         }
         Action::Continue
     }
@@ -284,25 +313,21 @@ impl App {
             input: shown.map(Value::to_string).unwrap_or_default(),
             untouched: true,
             error: None,
+            focus: Control::Input,
+            areas: [Control::Input, Control::Save, Control::Cancel].map(|c| (c, Rect::default())),
         });
-        self.settings_table.select_column(Some(CURRENT_COLUMN));
     }
 
-    fn close_editor(&mut self) {
-        self.editor = None;
-        self.settings_table.select_column(None);
-    }
-
-    /// Close the editor after a save; keep it open to retry after a failure.
+    /// Close the dialog after a save; keep it open to retry after a failure.
     fn finish_edit(&mut self, result: Result<String, String>) {
         match result {
             Ok(done) => {
-                self.close_editor();
+                self.editor = None;
                 self.message = Some(Line::from(done).green());
             }
             Err(err) => {
                 if let Some(editor) = &mut self.editor {
-                    editor.error = Some(err);
+                    editor.fail(err);
                 }
             }
         }
@@ -384,17 +409,28 @@ impl App {
             .saturating_add_signed(delta.clamp(-1, 1) as i16);
     }
 
-    fn on_mouse(&mut self, mouse: MouseEvent) {
-        if self.editor.is_some() {
-            return; // The row being edited must stay selected.
-        }
+    fn on_mouse(&mut self, mouse: MouseEvent, ctx: &Ctx, registry: &Registry) -> Action {
         let pos = Position::new(mouse.column, mouse.row);
+        // The dialog is modal: clicks outside its controls do nothing.
+        if let Some(editor) = &mut self.editor {
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                && let Some((control, _)) = editor.areas.into_iter().find(|(_, a)| a.contains(pos))
+            {
+                editor.focus = control;
+                match control {
+                    Control::Input => {}
+                    Control::Save => return self.save(ctx, registry),
+                    Control::Cancel => self.editor = None,
+                }
+            }
+            return Action::Continue;
+        }
         let pane = if self.modules_area.contains(pos) {
             Focus::Modules
         } else if self.settings_area.contains(pos) {
             Focus::Settings
         } else {
-            return;
+            return Action::Continue;
         };
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
@@ -407,6 +443,7 @@ impl App {
             MouseEventKind::ScrollUp => self.scroll(pane, -1),
             _ => {}
         }
+        Action::Continue
     }
 
     /// The list or table row drawn at screen row `y`, if any.
@@ -471,14 +508,10 @@ impl App {
                 let header = Row::new(["Setting", "Current", "Saved", "Default", "Recommended"])
                     .style(Style::new().add_modifier(Modifier::BOLD));
                 let body = rows.iter().map(|(spec, s)| {
-                    let current = match &self.editor {
-                        Some(editor) if editor.spec.key == spec.key => editor.cell(),
-                        _ => show(&s.current),
-                    };
                     let mark = if s.managed { "* " } else { "  " };
                     let row = Row::new(vec![
                         format!("{mark}{}", spec.title),
-                        current,
+                        show(&s.current),
                         show(&s.persisted),
                         show(&s.default),
                         s.recommended
@@ -496,7 +529,7 @@ impl App {
                     body,
                     [
                         Constraint::Min(28),
-                        Constraint::Length(CURRENT_WIDTH),
+                        Constraint::Length(8),
                         Constraint::Length(8),
                         Constraint::Length(8),
                         Constraint::Length(12),
@@ -504,11 +537,9 @@ impl App {
                 )
                 .header(header)
                 .block(block)
-                // While editing, only the edited cell gets the bright bar.
                 .row_highlight_style(selection(
                     self.focus == Focus::Settings && self.editor.is_none(),
-                ))
-                .cell_highlight_style(selection(true));
+                ));
                 frame.render_stateful_widget(table, right, &mut self.settings_table);
             }
             Err(err) => frame.render_widget(
@@ -520,18 +551,98 @@ impl App {
         }
 
         // Details of the selected setting.
-        let title = if self.editor.is_some() {
-            " New value "
-        } else {
-            " Details "
-        };
         frame.render_widget(
             Paragraph::new(self.detail_lines())
                 .wrap(Wrap { trim: true })
-                .block(pane(title, self.editor.is_some())),
+                .block(Block::bordered().title(" Details ")),
             details,
         );
         self.draw_footer(frame, footer);
+
+        // Over the tables when it fits, so Details stays readable.
+        let over = if main.height >= DIALOG_HEIGHT {
+            main
+        } else {
+            frame.area()
+        };
+        self.draw_editor(frame, over);
+    }
+
+    fn draw_editor(&mut self, frame: &mut Frame, over: Rect) {
+        let Some((_, s)) = self.selected_setting() else {
+            return;
+        };
+        let mut values = vec![
+            format!("Current {}", show(&s.current)),
+            format!("Saved {}", show(&s.persisted)),
+            format!("Default {}", show(&s.default)),
+        ];
+        if let Some(r) = &s.recommended {
+            values.push(format!("Recommended {}", r.value));
+        }
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
+
+        let area = over.centered(
+            Constraint::Length(DIALOG_WIDTH),
+            Constraint::Length(DIALOG_HEIGHT),
+        );
+        let block = pane(&format!(" Change {} ", editor.spec.title), true);
+        let [values_area, _, input, hint, buttons] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(3),
+            Constraint::Fill(1),
+            Constraint::Length(1),
+        ])
+        .horizontal_margin(1)
+        .areas(block.inner(area));
+        let [_, save, _, cancel] = Layout::horizontal([
+            Constraint::Fill(1),
+            Constraint::Length(8),
+            Constraint::Length(2),
+            Constraint::Length(10),
+        ])
+        .areas(buttons);
+        editor.areas = [
+            (Control::Input, input),
+            (Control::Save, save),
+            (Control::Cancel, cancel),
+        ];
+
+        frame.render_widget(Clear, area);
+        frame.render_widget(block, area);
+        frame.render_widget(Line::from(values.join(" · ")).dim(), values_area);
+
+        let input_block = pane(" New value ", editor.focus == Control::Input);
+        let text_area = input_block.inner(input);
+        // Keep the end in view, with room for the cursor after it.
+        let text = Line::from(editor.input.as_str());
+        let width = text.width() as u16;
+        let hidden = (width + 1).saturating_sub(text_area.width);
+        frame.render_widget(
+            Paragraph::new(text).scroll((0, hidden)).block(input_block),
+            input,
+        );
+        if editor.focus == Control::Input && !text_area.is_empty() {
+            frame.set_cursor_position((text_area.x + width - hidden, text_area.y));
+        }
+
+        let hint_line = match &editor.error {
+            Some(err) => Line::from(err.clone()).red(),
+            None => Line::from(format!("Enter {}.", accepted(&editor.spec.kind))).dim(),
+        };
+        frame.render_widget(Paragraph::new(hint_line).wrap(Wrap { trim: true }), hint);
+        for (label, control, area) in [
+            ("[ Save ]", Control::Save, save),
+            ("[ Cancel ]", Control::Cancel, cancel),
+        ] {
+            frame.render_widget(
+                Line::from(label).style(selection(editor.focus == control)),
+                area,
+            );
+        }
     }
 
     fn draw_about(&mut self, frame: &mut Frame, area: Rect) {
@@ -609,7 +720,7 @@ impl App {
 
     fn draw_footer(&self, frame: &mut Frame, footer: Rect) {
         let line = if self.editor.is_some() {
-            Line::from(" Enter save · Esc cancel").dim()
+            Line::from(" Enter save · Tab next field · Esc cancel").dim()
         } else if let Some(message) = &self.message {
             let mut line = message.clone();
             line.spans.insert(0, " ".into());
@@ -628,17 +739,6 @@ impl App {
         let Some((spec, s)) = self.selected_setting() else {
             return Vec::new();
         };
-        if let Some(editor) = &self.editor {
-            let mut lines = vec![
-                Line::from(format!("{}  ({})", spec.title, spec.key)).bold(),
-                Line::from(format!("Enter {}.", accepted(&spec.kind))),
-            ];
-            if let Some(err) = &editor.error {
-                lines.push(Line::from(err.clone()).red());
-            }
-            lines.push(Line::from(spec.help));
-            return lines;
-        }
         let mut lines = vec![
             Line::from(format!("{}  ({})", spec.title, spec.key)).bold(),
             Line::from(spec.help),
@@ -669,12 +769,17 @@ impl Editor {
             .map_err(|e| e.to_string())
     }
 
-    /// The input with a cursor; its end when it is wider than the column.
-    fn cell(&self) -> String {
-        let room = usize::from(CURRENT_WIDTH) - 1;
-        let skip = self.input.chars().count().saturating_sub(room);
-        let tail: String = self.input.chars().skip(skip).collect();
-        format!("{tail}_")
+    /// Show why it was not saved, ready to correct the value.
+    fn fail(&mut self, error: String) {
+        self.error = Some(error);
+        self.focus = Control::Input;
+    }
+
+    fn move_focus(&mut self, delta: isize) {
+        let order = self.areas.map(|(control, _)| control);
+        let now = order.iter().position(|c| *c == self.focus).unwrap_or(0);
+        let next = (now as isize + delta).rem_euclid(order.len() as isize);
+        self.focus = order[next as usize];
     }
 }
 
@@ -864,8 +969,9 @@ mod tests {
         app.on_key(KeyCode::Enter.into(), &ctx, &registry);
         type_text(&mut app, &ctx, &registry, "150");
         let editing = screen(&mut app, 110, 30);
-        assert!(editing.contains("150_"), "{editing}");
+        assert!(editing.contains("│150 "), "{editing}");
         assert!(editing.contains("from 0 to 200"), "{editing}");
+        assert!(editing.contains("[ Save ]  [ Cancel ]"), "{editing}");
 
         let Action::Apply(plan) = app.on_key(KeyCode::Enter.into(), &ctx, &registry) else {
             panic!("Enter should save");
@@ -883,7 +989,7 @@ mod tests {
     }
 
     #[test]
-    fn a_bad_value_keeps_the_editor_open() {
+    fn a_bad_value_keeps_the_dialog_open() {
         let (_dir, ctx, registry, mut app) = editable();
         app.on_key(KeyCode::Enter.into(), &ctx, &registry);
         type_text(&mut app, &ctx, &registry, "201");
@@ -911,5 +1017,57 @@ mod tests {
         let action = app.on_key(KeyCode::Enter.into(), &ctx, &registry);
         assert!(matches!(action, Action::Continue) && app.editor.is_none());
         assert!(!ctx.exists("/etc/tunecraft/state.toml"));
+    }
+
+    fn click(app: &mut App, ctx: &Ctx, registry: &Registry, control: Control) -> Action {
+        screen(app, 80, 24); // Places the controls.
+        let areas = app.editor.as_ref().unwrap().areas;
+        let (_, area) = areas.into_iter().find(|(c, _)| *c == control).unwrap();
+        let mouse = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: area.x + 1,
+            row: area.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.on_mouse(mouse, ctx, registry)
+    }
+
+    #[test]
+    fn dialog_buttons_work_with_the_mouse() {
+        let (_dir, ctx, registry, mut app) = editable();
+        app.on_key(KeyCode::Enter.into(), &ctx, &registry);
+        type_text(&mut app, &ctx, &registry, "150");
+        let action = click(&mut app, &ctx, &registry, Control::Save);
+        assert!(
+            matches!(action, Action::Apply(plan) if plan.label() == "set memory.swappiness=150")
+        );
+
+        let action = click(&mut app, &ctx, &registry, Control::Cancel);
+        assert!(matches!(action, Action::Continue) && app.editor.is_none());
+    }
+
+    #[test]
+    fn dialog_buttons_work_with_the_keyboard() {
+        let (_dir, ctx, registry, mut app) = editable();
+        app.on_key(KeyCode::Enter.into(), &ctx, &registry);
+        type_text(&mut app, &ctx, &registry, "150");
+        app.on_key(KeyCode::Tab.into(), &ctx, &registry);
+        assert_eq!(app.editor.as_ref().unwrap().focus, Control::Save);
+        let action = app.on_key(KeyCode::Enter.into(), &ctx, &registry);
+        assert!(matches!(action, Action::Apply(_)));
+
+        app.on_key(KeyCode::Right.into(), &ctx, &registry);
+        assert_eq!(app.editor.as_ref().unwrap().focus, Control::Cancel);
+        app.on_key(KeyCode::Enter.into(), &ctx, &registry);
+        assert!(app.editor.is_none());
+    }
+
+    #[test]
+    fn dialog_survives_a_tiny_terminal() {
+        let (_dir, ctx, registry, mut app) = editable();
+        app.on_key(KeyCode::Enter.into(), &ctx, &registry);
+        for (width, height) in [(1, 1), (10, 4), (40, 10)] {
+            screen(&mut app, width, height);
+        }
     }
 }
