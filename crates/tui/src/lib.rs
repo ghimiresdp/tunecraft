@@ -19,26 +19,21 @@ use ratatui::crossterm::execute;
 use ratatui::crossterm::style::force_color_output;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    Block, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap,
-};
+use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 use tunecraft_core::{
     about::{About, Section},
     ctx::Ctx,
-    model::{Kind, SettingSpec, SettingState, Support, Value},
+    model::{SettingSpec, SettingState, Support, Value},
     modules::Registry,
-    planner::{self, Change, Plan},
+    planner::Plan,
     state::State,
 };
 
-use components::dialog::{Control, Controls};
+use components::dialog::Control;
+use components::editor::{self, Editor};
 use components::picker::{Outcome, Picker};
 pub use theme::Theme;
-
-/// Size of the edit dialog, borders included.
-const DIALOG_WIDTH: u16 = 62;
-const DIALOG_HEIGHT: u16 = 11;
 
 /// Longest time between the two clicks of a double-click. Terminals report
 /// only single clicks.
@@ -62,18 +57,6 @@ enum Focus {
 enum Page {
     About,
     Module(usize),
-}
-
-/// The dialog that changes the selected setting.
-struct Editor {
-    spec: SettingSpec,
-    input: String,
-    /// Still the value the dialog opened with: typing replaces it, and Enter
-    /// in the text box closes the dialog without saving.
-    untouched: bool,
-    /// Why the last attempt did not save.
-    error: Option<String>,
-    controls: Controls,
 }
 
 /// What the event loop has to do after a key press or click.
@@ -369,13 +352,10 @@ impl App {
             return;
         }
         let shown = s.current.as_ref().or(s.persisted.as_ref());
-        self.editor = Some(Editor {
-            spec: *spec,
-            input: shown.map(Value::to_string).unwrap_or_default(),
-            untouched: true,
-            error: None,
-            controls: Controls::new(),
-        });
+        self.editor = Some(Editor::new(
+            *spec,
+            shown.map(Value::to_string).unwrap_or_default(),
+        ));
     }
 
     /// Close the dialog after a save; keep it open to retry after a failure.
@@ -682,7 +662,7 @@ impl App {
         self.draw_footer(frame, footer);
 
         // Over the tables when it fits, so Details stays readable.
-        let over = if main.height >= DIALOG_HEIGHT {
+        let over = if main.height >= editor::HEIGHT {
             main
         } else {
             frame.area()
@@ -691,65 +671,13 @@ impl App {
     }
 
     fn draw_editor(&mut self, frame: &mut Frame, over: Rect) {
-        let theme = self.theme;
         let Some((_, s)) = self.selected_setting() else {
             return;
         };
-        let mut values = vec![
-            format!("Current {}", show(&s.current)),
-            format!("Saved {}", show(&s.persisted)),
-            format!("Default {}", show(&s.default)),
-        ];
-        if let Some(r) = &s.recommended {
-            values.push(format!("Recommended {}", r.value));
+        let values = editor::values(s);
+        if let Some(editor) = &mut self.editor {
+            editor.draw(frame, &self.theme, over, &values);
         }
-        let Some(editor) = &mut self.editor else {
-            return;
-        };
-
-        let area = over.centered(
-            Constraint::Length(DIALOG_WIDTH),
-            Constraint::Length(DIALOG_HEIGHT),
-        );
-        let block = theme.pane(&format!(" Change {} ", editor.spec.title), true);
-        let [values_area, _, input, hint, buttons] = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(3),
-            Constraint::Fill(1),
-            Constraint::Length(1),
-        ])
-        .horizontal_margin(1)
-        .areas(block.inner(area));
-        frame.render_widget(Clear, area);
-        frame.render_widget(block, area);
-        frame.render_widget(
-            Line::from(values.join(" · ")).style(theme.muted()),
-            values_area,
-        );
-
-        let input_block = theme.pane(" New value ", editor.controls.focus == Control::Input);
-        let text_area = input_block.inner(input);
-        // Keep the end in view, with room for the cursor after it.
-        let text = Line::from(editor.input.as_str());
-        let width = text.width() as u16;
-        let hidden = (width + 1).saturating_sub(text_area.width);
-        frame.render_widget(
-            Paragraph::new(text).scroll((0, hidden)).block(input_block),
-            input,
-        );
-        if editor.controls.focus == Control::Input && !text_area.is_empty() {
-            frame.set_cursor_position((text_area.x + width - hidden, text_area.y));
-        }
-
-        let hint_line = match &editor.error {
-            Some(err) => Line::from(err.clone()).style(theme.error()),
-            None => {
-                Line::from(format!("Enter {}.", accepted(&editor.spec.kind))).style(theme.muted())
-            }
-        };
-        frame.render_widget(Paragraph::new(hint_line).wrap(Wrap { trim: true }), hint);
-        editor.controls.draw_buttons(frame, &theme, input, buttons);
     }
 
     fn draw_about(&mut self, frame: &mut Frame, area: Rect) {
@@ -872,35 +800,6 @@ impl App {
             lines.push(Line::from(format!("Conflict: {conflict}")).style(self.theme.warning()));
         }
         lines
-    }
-}
-
-impl Editor {
-    fn plan(&self, ctx: &Ctx, registry: &Registry) -> Result<Plan, String> {
-        let value = self.spec.kind.parse(&self.input)?;
-        let change = Change {
-            key: self.spec.key.to_owned(),
-            value,
-        };
-        State::load(ctx)
-            .and_then(|state| planner::plan(ctx, registry, &state, &[change]))
-            .map_err(|e| e.to_string())
-    }
-
-    /// Show why it was not saved, ready to correct the value.
-    fn fail(&mut self, error: String) {
-        self.error = Some(error);
-        self.controls.focus = Control::Input;
-    }
-}
-
-/// What can be typed for a setting, to follow "Enter".
-fn accepted(kind: &Kind) -> String {
-    match kind {
-        Kind::Int { min, max } => format!("a whole number from {min} to {max}"),
-        Kind::Bool => "on or off".into(),
-        Kind::Choice { options } => format!("one of: {}", options.join(", ")),
-        Kind::Size { .. } => "a size such as 8G or 512M, or off".into(),
     }
 }
 
