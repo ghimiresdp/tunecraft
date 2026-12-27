@@ -1,3 +1,5 @@
+mod uninstall;
+
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -100,6 +102,20 @@ enum Command {
     /// version and backend.
     #[command(visible_alias = "about")]
     Info,
+    /// Remove Tunecraft. Your settings stay as they are unless you pass
+    /// --revert.
+    Uninstall {
+        /// Also restore the values from before Tunecraft and delete all
+        /// snapshots.
+        #[arg(long)]
+        revert: bool,
+        /// Show what would be restored and deleted, without doing it.
+        #[arg(long)]
+        dry_run: bool,
+        /// Uninstall without asking.
+        #[arg(short, long)]
+        yes: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -166,6 +182,11 @@ fn run() -> Result<()> {
         } => revert(&ctx, id, dry_run, yes, json),
         Command::Snapshots => snapshots(&ctx, json),
         Command::Info => info(&ctx, json),
+        Command::Uninstall {
+            revert,
+            dry_run,
+            yes,
+        } => uninstall::run(&ctx, revert, dry_run, yes, json),
     }
 }
 
