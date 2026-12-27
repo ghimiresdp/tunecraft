@@ -1,11 +1,11 @@
+mod host;
+mod output;
 mod uninstall;
 
-use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anstyle::{AnsiColor, Style};
 use anyhow::{Context, Result, bail};
 use clap::builder::PossibleValuesParser;
 use clap::{Parser, Subcommand, ValueEnum};
@@ -13,8 +13,8 @@ use serde_json::json;
 use tunecraft_core::{
     about::About,
     ctx::Ctx,
-    executor::{self, HostRunner, RecordingRunner, Runner},
-    model::{Op, SettingState, Value},
+    executor,
+    model::SettingState,
     modules::Registry,
     planner::{self, Plan},
     snapshot,
@@ -22,6 +22,9 @@ use tunecraft_core::{
     undo_all,
 };
 use tunecraft_tui::Theme;
+
+use crate::host::{confirm, require_root, runner};
+use crate::output::{print_ops, show};
 
 #[derive(Parser)]
 #[command(
@@ -323,18 +326,6 @@ fn execute(ctx: &Ctx, plan: &Plan, dry_run: bool, yes: bool, json: bool) -> Resu
     Ok(())
 }
 
-/// Runs programs on the host; only prints them with `--root`.
-fn runner(ctx: &Ctx) -> Box<dyn Runner> {
-    if ctx.is_host() {
-        Box::new(HostRunner)
-    } else {
-        Box::new(RecordingRunner {
-            echo: true,
-            ..Default::default()
-        })
-    }
-}
-
 fn print_notes(plan: &Plan) {
     for note in &plan.notes {
         println!("Note: {note}");
@@ -456,56 +447,6 @@ fn info(ctx: &Ctx, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// Print each op as `planner::describe` words it, indented, with its diff
-/// lines coloured: removed red, added green, hunk headers cyan.
-fn print_ops(ctx: &Ctx, ops: &[Op]) -> Result<()> {
-    for op in ops {
-        for line in planner::describe(ctx, op)?.lines() {
-            let style = diff_style(line);
-            anstream::println!("  {style}{line}{style:#}");
-        }
-    }
-    Ok(())
-}
-
-fn diff_style(line: &str) -> Style {
-    // `describe` always names the two sides `a/...` and `b/...`, which tells
-    // a file header apart from a removed line that starts with `--`.
-    if line.starts_with("--- a/") || line.starts_with("+++ b/") {
-        Style::new().bold()
-    } else if line.starts_with("@@") {
-        AnsiColor::Cyan.on_default()
-    } else if line.starts_with('-') {
-        AnsiColor::Red.on_default()
-    } else if line.starts_with('+') {
-        AnsiColor::Green.on_default()
-    } else {
-        Style::new()
-    }
-}
-
-fn require_root(ctx: &Ctx) -> Result<()> {
-    if ctx.is_host() && !rustix::process::geteuid().is_root() {
-        bail!("changing system settings needs root; run the same command with sudo");
-    }
-    Ok(())
-}
-
-fn confirm(question: &str) -> Result<bool> {
-    if !io::stdin().is_terminal() {
-        bail!("not asking for confirmation without a terminal; pass --yes");
-    }
-    eprint!("{question} [y/N] ");
-    io::stderr().flush()?;
-    let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
-    Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
-}
-
-fn show(value: &Option<Value>) -> String {
-    value.as_ref().map_or_else(|| "-".into(), Value::to_string)
-}
-
 fn age(created_unix: u64) -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -517,34 +458,5 @@ fn age(created_unix: u64) -> String {
         60..3600 => format!("{}m ago", secs / 60),
         3600..86400 => format!("{}h ago", secs / 3600),
         _ => format!("{}d ago", secs / 86400),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn diff_style_colours_only_diff_lines() {
-        let red = AnsiColor::Red.on_default();
-        let green = AnsiColor::Green.on_default();
-        assert_eq!(
-            diff_style("--- a/etc/sysctl.d/99-tunecraft.conf"),
-            Style::new().bold()
-        );
-        assert_eq!(
-            diff_style("+++ b/etc/sysctl.d/99-tunecraft.conf"),
-            Style::new().bold()
-        );
-        assert_eq!(diff_style("@@ -1,3 +1,3 @@"), AnsiColor::Cyan.on_default());
-        assert_eq!(diff_style("-vm.swappiness = 60"), red);
-        assert_eq!(diff_style("+vm.swappiness = 180"), green);
-        // A removed line that itself starts with `--` is still a removal.
-        assert_eq!(diff_style("--- not a header"), red);
-        assert_eq!(diff_style(" vm.page-cluster = 0"), Style::new());
-        assert_eq!(
-            diff_style("set /proc/sys/vm/swappiness 60 -> 180 (now)"),
-            Style::new()
-        );
     }
 }
