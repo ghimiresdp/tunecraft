@@ -27,6 +27,7 @@ pub mod platform;
 pub mod snapshot;
 pub mod state;
 pub mod sysctl;
+pub mod undo_all;
 pub mod zram;
 
 pub use error::{Error, Result};

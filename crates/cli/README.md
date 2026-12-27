@@ -32,6 +32,19 @@ cargo install tunecraft
 Prebuilt binaries and an install script that needs no Rust are described in the
 [README on GitHub](https://github.com/ghimiresdp/tunecraft#installation).
 
+## Uninstall
+
+```sh
+cargo uninstall tunecraft
+```
+
+**This does not restore the settings you changed.** To put the old values back,
+run this **before** you uninstall. It shows the changes and asks first.
+
+```sh
+sudo "$(command -v tune)" revert --all
+```
+
 ## Usage
 
 ```sh

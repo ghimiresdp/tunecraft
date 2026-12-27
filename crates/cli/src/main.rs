@@ -1,3 +1,5 @@
+mod uninstall;
+
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -17,6 +19,7 @@ use tunecraft_core::{
     planner::{self, Plan},
     snapshot,
     state::State,
+    undo_all,
 };
 use tunecraft_tui::Theme;
 
@@ -84,6 +87,9 @@ enum Command {
     /// Restore a snapshot (the latest if no id is given).
     Revert {
         id: Option<String>,
+        /// Undo everything, back to the values from before Tunecraft.
+        #[arg(long, conflicts_with = "id")]
+        all: bool,
         /// Show what would be restored, as a diff, without restoring it.
         #[arg(long)]
         dry_run: bool,
@@ -96,6 +102,20 @@ enum Command {
     /// version and backend.
     #[command(visible_alias = "about")]
     Info,
+    /// Remove Tunecraft. Your settings stay as they are unless you pass
+    /// --revert.
+    Uninstall {
+        /// Also restore the values from before Tunecraft and delete all
+        /// snapshots.
+        #[arg(long)]
+        revert: bool,
+        /// Show what would be restored and deleted, without doing it.
+        #[arg(long)]
+        dry_run: bool,
+        /// Uninstall without asking.
+        #[arg(short, long)]
+        yes: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -151,9 +171,22 @@ fn run() -> Result<()> {
             let plan = planner::plan(&ctx, &registry, &State::load(&ctx)?, &[])?;
             execute(&ctx, &plan, dry_run, yes, json)
         }
-        Command::Revert { id, dry_run, yes } => revert(&ctx, id, dry_run, yes, json),
+        Command::Revert {
+            all: true,
+            dry_run,
+            yes,
+            ..
+        } => revert_all(&ctx, dry_run, yes, json),
+        Command::Revert {
+            id, dry_run, yes, ..
+        } => revert(&ctx, id, dry_run, yes, json),
         Command::Snapshots => snapshots(&ctx, json),
         Command::Info => info(&ctx, json),
+        Command::Uninstall {
+            revert,
+            dry_run,
+            yes,
+        } => uninstall::run(&ctx, revert, dry_run, yes, json),
     }
 }
 
@@ -341,6 +374,38 @@ fn revert(ctx: &Ctx, id: Option<String>, dry_run: bool, yes: bool, json: bool) -
     if let Some(before) = snapshot::revert(ctx, &target.id, runner(ctx).as_ref())? {
         eprintln!(
             "Reverted. The state before this revert is snapshot {}.",
+            before.id
+        );
+    }
+    Ok(())
+}
+
+fn revert_all(ctx: &Ctx, dry_run: bool, yes: bool, json: bool) -> Result<()> {
+    let undo = undo_all::plan(ctx)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&undo)?);
+    } else {
+        if undo.ops.is_empty() {
+            println!("Nothing to restore.");
+        } else {
+            println!("Restore the settings from before Tunecraft:");
+            print_ops(ctx, &undo.ops)?;
+        }
+        for note in &undo.notes {
+            println!("Note: {note}");
+        }
+    }
+    if dry_run || undo.ops.is_empty() {
+        return Ok(());
+    }
+    require_root(ctx)?;
+    if !yes && !confirm("Revert everything?")? {
+        eprintln!("Not reverted.");
+        return Ok(());
+    }
+    if let Some(before) = undo_all::apply(ctx, &undo, runner(ctx).as_ref())? {
+        eprintln!(
+            "Reverted everything. Undo with `tune revert {}`.",
             before.id
         );
     }

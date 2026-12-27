@@ -63,9 +63,49 @@ cargo install tunecraft
 `sudo` often does not search `~/.cargo/bin` or `~/.local/bin`. If `sudo tune`
 is not found, use `sudo "$(command -v tune)"`; the TUI does this by itself.
 
-To uninstall, run `sudo rm /usr/local/bin/tune`. That keeps the settings you
-changed. If you want the old values back, first undo your changes with
-`sudo tune revert <id>`; `tune snapshots` lists the ids.
+### Uninstall
+
+```sh
+sudo tune uninstall                    # remove Tunecraft, keep your settings
+sudo tune uninstall --revert           # also put the old values back
+```
+
+Both show what they will do and ask first; `--dry-run` only shows it.
+
+> [!WARNING]
+>
+> **Without `--revert`, your settings are not restored.** They stay active, also
+> after a reboot. The snapshots are kept too, so you can still install Tunecraft
+> again and use `--revert` later.
+
+`--revert` undoes all changes at once, back to the values from before Tunecraft
+first changed them. Then it deletes the snapshots, so this cannot be undone.
+
+The theme you saved stays in `~/.config/tunecraft`. Version 0.2.0 and older have
+no `tune uninstall` or `tune revert --all`; update first.
+
+**If you installed with cargo**, `tune uninstall` only tells you to use cargo
+instead. That does not restore your settings either, so put the old values back
+first if you want them:
+
+```sh
+sudo "$(command -v tune)" revert --all
+cargo uninstall tunecraft
+```
+
+If you already deleted `tune` and cannot install it again, delete the files it
+wrote and reboot:
+
+```sh
+sudo rm -f /etc/sysctl.d/99-tunecraft.conf \
+  /etc/tmpfiles.d/tunecraft.conf \
+  /etc/systemd/zram-generator.conf.d/99-tunecraft.conf \
+  /etc/tunecraft/state.toml
+```
+
+This does not cover fstrim, which has no file of its own. If you changed it, set
+it back with `sudo systemctl enable --now fstrim.timer`, or `disable` instead of
+`enable`.
 
 ## Usage
 
@@ -84,7 +124,9 @@ sudo tune set fstrim.enabled=on
 tune snapshots
 tune revert --dry-run                  # preview the undo as a diff
 sudo tune revert                       # undo the last change
+sudo tune revert --all                 # undo all changes
 tune info                              # system, zram, version (alias: about)
+sudo tune uninstall                    # see Uninstall above
 ```
 
 In the TUI, press Enter on a setting or double-click it to open a dialog, type a

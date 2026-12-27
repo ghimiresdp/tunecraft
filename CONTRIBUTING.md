@@ -143,6 +143,13 @@ there. `multipass exec` sets `TERM=dumb`, which turns colour off.
    reboot; `sudo tune revert` turns it on again. After
    `sudo systemctl stop fstrim.timer`, `tune status` marks a managed timer `!`
    and `sudo tune apply` starts it.
+9. **Revert everything.** After changing memory, zram and fstrim settings one
+   by one, `sudo tune revert --all` puts all old values back, and
+   `sudo tune revert` brings the changes back.
+10. **Uninstall.** With those changes in place, `sudo tune uninstall` lists them
+    as not restored and removes only the program. Install it again:
+    `sudo tune uninstall --revert` puts all old values back and leaves no
+    `/etc/tunecraft` or `/var/lib/tunecraft`.
 
 Each `set`, `apply` and `revert` saves a snapshot of the old state in
 `/var/lib/tunecraft/snapshots/`; `tune snapshots` lists them. When you are
