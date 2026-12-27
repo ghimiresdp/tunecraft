@@ -110,14 +110,24 @@ pub fn validate(op: &Op) -> Result<()> {
 /// Apply a plan. Returns the snapshot taken before the change, or `None` if
 /// there was nothing to do.
 pub fn apply(ctx: &Ctx, plan: &Plan, runner: &dyn Runner) -> Result<Option<Manifest>> {
-    if plan.is_empty() {
+    apply_ops(ctx, &plan.ops, &plan.label(), runner)
+}
+
+/// [`apply`] for ops that do not come from a plan of settings.
+pub(crate) fn apply_ops(
+    ctx: &Ctx,
+    ops: &[Op],
+    label: &str,
+    runner: &dyn Runner,
+) -> Result<Option<Manifest>> {
+    if ops.is_empty() {
         return Ok(None);
     }
-    for op in &plan.ops {
+    for op in ops {
         validate(op)?;
     }
-    let manifest = snapshot::create(ctx, &plan.ops, &plan.label())?;
-    for op in &plan.ops {
+    let manifest = snapshot::create(ctx, ops, label)?;
+    for op in ops {
         if let Err(err) = run_op(ctx, op, runner).and_then(|()| verify(ctx, op, runner)) {
             // Best effort: the original error matters more than a restore error.
             let _ = snapshot::restore(ctx, &manifest, runner);

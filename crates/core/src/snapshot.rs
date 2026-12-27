@@ -28,6 +28,10 @@ pub struct Manifest {
     pub zram: Option<ZramBackup>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub services: Vec<ServiceBackup>,
+    /// Set once the change after this snapshot undid everything, so that a later
+    /// [`undo_all`](crate::undo_all) does not go back further.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undid_all: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,11 +139,19 @@ pub fn create(ctx: &Ctx, ops: &[Op], label: &str) -> Result<Manifest> {
         params,
         zram,
         services,
+        undid_all: false,
     };
-    let json = serde_json::to_string_pretty(&manifest).map_err(|e| Error::State(e.to_string()))?;
-    let path = dir.join("manifest.json");
-    write_atomic(&path, json.as_bytes()).map_err(|e| Error::io(&path, e))?;
+    save(ctx, &manifest)?;
     Ok(manifest)
+}
+
+pub(crate) fn save(ctx: &Ctx, manifest: &Manifest) -> Result<()> {
+    let json = serde_json::to_string_pretty(manifest).map_err(|e| Error::State(e.to_string()))?;
+    let path = ctx
+        .path(SNAPSHOT_DIR)
+        .join(&manifest.id)
+        .join("manifest.json");
+    write_atomic(&path, json.as_bytes()).map_err(|e| Error::io(&path, e))
 }
 
 /// The ops that put files, kernel values, zram and services back as they were when the
@@ -170,19 +182,11 @@ pub fn restore_ops(ctx: &Ctx, manifest: &Manifest) -> Result<Vec<Op>> {
             },
         });
     }
-    ops.extend(manifest.params.iter().map(|param| Op::WriteKernelParam {
-        path: param.path.clone(),
-        value: param.previous.clone(),
-    }));
     // After the files, because zram is set up from them.
     ops.extend(manifest.zram.iter().map(|zram| Op::SetZram {
         device: zram.previous.clone(),
     }));
-    ops.extend(manifest.services.iter().map(|backup| Op::SetService {
-        service: backup.service,
-        enabled: backup.enabled,
-        running: backup.running.unwrap_or(backup.enabled),
-    }));
+    ops.extend(runtime_ops(manifest));
 
     let mut needed = Vec::with_capacity(ops.len());
     for op in ops {
@@ -191,6 +195,20 @@ pub fn restore_ops(ctx: &Ctx, manifest: &Manifest) -> Result<Vec<Op>> {
         }
     }
     Ok(needed)
+}
+
+/// The ops that put back the kernel values and services of a snapshot.
+pub(crate) fn runtime_ops(manifest: &Manifest) -> Vec<Op> {
+    let params = manifest.params.iter().map(|param| Op::WriteKernelParam {
+        path: param.path.clone(),
+        value: param.previous.clone(),
+    });
+    let services = manifest.services.iter().map(|backup| Op::SetService {
+        service: backup.service,
+        enabled: backup.enabled,
+        running: backup.running.unwrap_or(backup.enabled),
+    });
+    params.chain(services).collect()
 }
 
 /// Put everything back as it was when the snapshot was taken.
