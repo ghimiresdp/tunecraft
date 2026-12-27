@@ -3,8 +3,7 @@
 //! through sudo when needed (see "TUI apply" in ARCHITECTURE.md).
 
 mod apply;
-mod dialog;
-mod picker;
+mod components;
 mod theme;
 
 use std::io;
@@ -33,8 +32,8 @@ use tunecraft_core::{
     state::State,
 };
 
-use dialog::{Control, Controls};
-use picker::{Outcome, Picker};
+use components::dialog::{Control, Controls};
+use components::picker::{Outcome, Picker};
 pub use theme::Theme;
 
 /// Size of the edit dialog, borders included.

@@ -10,7 +10,7 @@ use ratatui::text::Line;
 use ratatui::widgets::{Clear, List, ListState, Paragraph, Wrap};
 
 use crate::DOUBLE_CLICK;
-use crate::dialog::{Control, Controls};
+use crate::components::dialog::{Control, Controls};
 use crate::theme::{self, Config, Theme};
 
 const WIDTH: u16 = 46;
