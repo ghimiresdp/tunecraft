@@ -98,6 +98,23 @@ makes the running device match. Restarting swap can go wrong, so:
   differ. zram-generator only logs a warning for an algorithm that the kernel
   does not have.
 
+## Undoing everything
+
+`tune revert --all` and `tune uninstall --revert` do not replay the snapshots
+one by one: `undo_all::plan` makes one list of ops, which the executor runs with
+the usual validation, snapshot and rollback.
+
+- Files that only Tunecraft writes are removed, whatever the snapshots say. A
+  backend lists them by lowering no intents at all.
+- Kernel values and services go back to the oldest snapshot of each one, but not
+  further than the last time everything was undone. The user may have changed
+  things by hand since then.
+- What cannot be restored now, like a full zram or a masked service, becomes a
+  note instead of an error, so it cannot block the rest.
+
+`tune uninstall` deletes the snapshots, and then the program, only after that
+succeeded.
+
 ## TUI apply
 
 The TUI normally runs as a regular user. To save an edit, it suspends itself,
