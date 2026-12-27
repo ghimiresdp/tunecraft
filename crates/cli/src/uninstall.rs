@@ -72,7 +72,7 @@ pub fn run(ctx: &Ctx, revert: bool, dry_run: bool, yes: bool, json: bool) -> Res
                 println!("No settings to restore.");
             } else {
                 println!("Restore the settings from before Tunecraft:");
-                super::print_ops(ctx, &restore.ops)?;
+                crate::output::print_ops(ctx, &restore.ops)?;
             }
             for note in &restore.notes {
                 println!("Note: {note}");
@@ -117,7 +117,7 @@ pub fn run(ctx: &Ctx, revert: bool, dry_run: bool, yes: bool, json: bool) -> Res
 
     // Check this first, not after half of the work is done.
     if restores || (revert && has_snapshots) {
-        super::require_root(ctx)?;
+        crate::host::require_root(ctx)?;
     }
     if let Some(file) = &program
         && let Some(dir) = file.parent()
@@ -128,13 +128,13 @@ pub fn run(ctx: &Ctx, revert: bool, dry_run: bool, yes: bool, json: bool) -> Res
             file.display()
         );
     }
-    if !yes && !super::confirm("Uninstall Tunecraft?")? {
+    if !yes && !crate::host::confirm("Uninstall Tunecraft?")? {
         eprintln!("Not uninstalled.");
         return Ok(());
     }
 
     if let Some(restore) = &restore {
-        undo_all::apply(ctx, restore, super::runner(ctx).as_ref())
+        undo_all::apply(ctx, restore, crate::host::runner(ctx).as_ref())
             .context("nothing was uninstalled")?;
         undo_all::remove_data(ctx)?;
     }
